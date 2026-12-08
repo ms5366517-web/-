@@ -1,0 +1,244 @@
+{
+  "entities": {
+    "StaffPermissions": {
+      "title": "StaffPermissions",
+      "description": "Granular RBAC permissions assigned by the pharmacy owner to staff members.",
+      "type": "object",
+      "properties": {
+        "canUseAi": { "type": "boolean" },
+        "canEditPrices": { "type": "boolean" },
+        "canAddProducts": { "type": "boolean" },
+        "canManageExcel": { "type": "boolean" },
+        "canViewActivityLogs": { "type": "boolean" }
+      },
+      "required": ["canUseAi", "canEditPrices", "canAddProducts", "canManageExcel", "canViewActivityLogs"]
+    },
+    "PharmacySettings": {
+      "title": "PharmacySettings",
+      "description": "Global cloud appearance, branding name, and layout preferences synced across all staff.",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "subtitle": { "type": "string", "maxLength": 160 },
+        "themeAccent": { "type": "string", "enum": ["emerald", "teal", "blue", "indigo"] },
+        "cardDensity": { "type": "string", "enum": ["comfortable", "compact"] },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["appName", "subtitle", "themeAccent", "cardDensity", "updatedBy", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Pharmacy user account with RBAC role, granular permissions, and active state.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "role": { "type": "string", "enum": ["owner", "staff"] },
+        "active": { "type": "boolean" },
+        "permissions": { "$ref": "#/entities/StaffPermissions" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "username", "email", "role", "active", "createdAt", "updatedAt"]
+    },
+    "StaffInvite": {
+      "title": "StaffInvite",
+      "description": "Pre-authorized staff invitation and role provisioning managed by pharmacy owner.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["owner", "staff"] },
+        "active": { "type": "boolean" },
+        "permissions": { "$ref": "#/entities/StaffPermissions" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "username", "displayName", "role", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Pharmacy product item with KWD price, stock, dispensing classification, cold-chain flag, expiry date, and optional discount.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "barcode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "activeIngredient": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "dosageForm": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "enum": ["medicines", "skincare", "vitamins", "other"] },
+        "dispensingType": { "type": "string", "enum": ["otc", "prescription", "controlled"] },
+        "priceKwd": { "type": "number" },
+        "stockQty": { "type": "integer" },
+        "requiresPrescription": { "type": "boolean" },
+        "requiresFridge": { "type": "boolean" },
+        "isFavorite": { "type": "boolean" },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "expiryDate": { "type": "string", "maxLength": 40 },
+        "discountPriceKwd": { "type": "number" },
+        "discountStartIso": { "type": "string", "maxLength": 40 },
+        "discountEndIso": { "type": "string", "maxLength": 40 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "barcode",
+        "nameAr",
+        "nameEn",
+        "activeIngredient",
+        "dosageForm",
+        "category",
+        "priceKwd",
+        "stockQty",
+        "requiresPrescription",
+        "requiresFridge",
+        "isFavorite",
+        "imageUrl",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProductMedia": {
+      "title": "ProductMedia",
+      "description": "Compact compressed box image payload for a pharmacy product.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dataUrl": { "type": "string", "minLength": 1, "maxLength": 150000 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "source": { "type": "string", "enum": ["upload", "auto", "asset"] },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "dataUrl", "mimeType", "source", "updatedBy", "updatedAt"]
+    },
+    "PharmacyOrder": {
+      "title": "PharmacyOrder",
+      "description": "Customer order and internal prescription review record kept strictly in-app.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 40 },
+        "deliveryAddress": { "type": "string", "maxLength": 240 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "items": { "type": "array" },
+        "totalKwd": { "type": "number" },
+        "hasPrescription": { "type": "boolean" },
+        "hasControlled": { "type": "boolean" },
+        "hasFridge": { "type": "boolean" },
+        "prescriptionRef": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["pending_rx_review", "approved", "preparing", "completed", "rejected"] },
+        "reviewNote": { "type": "string", "maxLength": 300 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "reviewedByName": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderNumber",
+        "customerName",
+        "items",
+        "totalKwd",
+        "hasPrescription",
+        "hasControlled",
+        "hasFridge",
+        "prescriptionRef",
+        "status",
+        "createdByUid",
+        "createdByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "In-app notification for prescription reviews, order updates, and stock alerts.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "kind": { "type": "string", "enum": ["order", "rx_review", "system", "stock"] },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "kind", "isRead", "createdByUid", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Audit log entry for pharmacy staff and owner activities.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "userRole": { "type": "string", "enum": ["owner", "staff"] },
+        "actionType": {
+          "type": "string",
+          "enum": [
+            "login",
+            "product_add",
+            "product_edit",
+            "product_delete",
+            "excel_prices",
+            "excel_discounts",
+            "ai_box_scan",
+            "ai_rx_scan",
+            "order_logged",
+            "rx_reviewed",
+            "staff_update",
+            "settings_update"
+          ]
+        },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "userName", "userRole", "actionType", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PharmacySettings" },
+      "description": "Shared pharmacy branding, app name, and theme configuration synced across all devices."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile, granular permissions, and RBAC role assignment."
+    },
+    "/staff_invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/StaffInvite" },
+      "description": "Owner-managed staff invitation records."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Shared pharmacy product catalog with prices, stock, dispensing classification, cold-chain flag, and discounts."
+    },
+    "/product_media/{productId}": {
+      "schema": { "$ref": "#/entities/ProductMedia" },
+      "description": "Compressed medicine box images separated from product list payloads."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/PharmacyOrder" },
+      "description": "Customer orders and internal pharmacist prescription review records."
+    },
+    "/app_notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Strictly in-app notifications for prescription reviews, orders, and inventory."
+    },
+    "/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Call center and owner audit logs."
+    }
+  }
+}

@@ -1,0 +1,412 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup connection check sentinel (zero PII, read-only single doc)
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // 2. Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedOwner() {
+      return isVerified() && request.auth.token.email.lower() == 'ms5366517@gmail.com';
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isOwner() {
+      return isBootstrappedOwner() || (
+        isVerified() &&
+        userDocExists() &&
+        userDoc().role == 'owner' &&
+        userDoc().active == true
+      );
+    }
+
+    function isActiveMember() {
+      return isBootstrappedOwner() || (
+        isVerified() &&
+        userDocExists() &&
+        userDoc().active == true
+      );
+    }
+
+    function canEditPricesOrProducts() {
+      return isOwner() || (
+        isActiveMember() &&
+        ('permissions' in userDoc()) &&
+        userDoc().permissions is map &&
+        (
+          (('canEditPrices' in userDoc().permissions) && userDoc().permissions.canEditPrices == true) ||
+          (('canAddProducts' in userDoc().permissions) && userDoc().permissions.canAddProducts == true) ||
+          (('canManageExcel' in userDoc().permissions) && userDoc().permissions.canManageExcel == true)
+        )
+      );
+    }
+
+    function canManageProducts() {
+      return isOwner() || (
+        isActiveMember() &&
+        ('permissions' in userDoc()) &&
+        userDoc().permissions is map &&
+        (
+          (('canAddProducts' in userDoc().permissions) && userDoc().permissions.canAddProducts == true) ||
+          (('canManageExcel' in userDoc().permissions) && userDoc().permissions.canManageExcel == true)
+        )
+      );
+    }
+
+    function canViewLogs() {
+      return isOwner() || (
+        isActiveMember() &&
+        ('permissions' in userDoc()) &&
+        userDoc().permissions is map &&
+        ('canViewActivityLogs' in userDoc().permissions) &&
+        userDoc().permissions.canViewActivityLogs == true
+      );
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidPermissions(perms) {
+      return perms is map &&
+        perms.keys().hasAll(['canUseAi', 'canEditPrices', 'canAddProducts', 'canManageExcel', 'canViewActivityLogs']) &&
+        perms.keys().hasOnly(['canUseAi', 'canEditPrices', 'canAddProducts', 'canManageExcel', 'canViewActivityLogs']) &&
+        perms.canUseAi is bool &&
+        perms.canEditPrices is bool &&
+        perms.canAddProducts is bool &&
+        perms.canManageExcel is bool &&
+        perms.canViewActivityLogs is bool;
+    }
+
+    function isSafeDefaultPermissions(perms) {
+      return isValidPermissions(perms) &&
+        perms.canEditPrices == false &&
+        perms.canAddProducts == false &&
+        perms.canManageExcel == false &&
+        perms.canViewActivityLogs == false;
+    }
+
+    function isValidUserProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.username is string && data.username.size() >= 1 && data.username.size() <= 60 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.role in ['owner', 'staff'] &&
+        data.active is bool &&
+        (!('whatsappPhone' in data) || data.whatsappPhone == null || (data.whatsappPhone is string && data.whatsappPhone.size() <= 30)) &&
+        (!('permissions' in data) || data.permissions == null || isValidPermissions(data.permissions)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStaffInvite(data) {
+      return data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.username is string && data.username.size() >= 1 && data.username.size() <= 60 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.role in ['owner', 'staff'] &&
+        data.active is bool &&
+        (!('whatsappPhone' in data) || data.whatsappPhone == null || (data.whatsappPhone is string && data.whatsappPhone.size() <= 30)) &&
+        (!('permissions' in data) || data.permissions == null || isValidPermissions(data.permissions)) &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 && data.createdBy.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPharmacySettings(data) {
+      return data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 100 &&
+        data.subtitle is string && data.subtitle.size() <= 160 &&
+        data.themeAccent in ['emerald', 'teal', 'blue', 'indigo'] &&
+        data.cardDensity in ['comfortable', 'compact'] &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 64 &&
+        data.nameAr is string && data.nameAr.size() >= 1 && data.nameAr.size() <= 160 &&
+        data.nameEn is string && data.nameEn.size() >= 1 && data.nameEn.size() <= 160 &&
+        data.activeIngredient is string && data.activeIngredient.size() >= 1 && data.activeIngredient.size() <= 160 &&
+        data.dosageForm is string && data.dosageForm.size() >= 1 && data.dosageForm.size() <= 80 &&
+        data.category in ['medicines', 'skincare', 'vitamins', 'other'] &&
+        (!('dispensingType' in data) || data.dispensingType == null || data.dispensingType in ['otc', 'prescription', 'controlled']) &&
+        data.priceKwd is number && data.priceKwd >= 0 && data.priceKwd <= 100000 &&
+        data.stockQty is int && data.stockQty >= 0 && data.stockQty <= 1000000 &&
+        data.requiresPrescription is bool &&
+        data.requiresFridge is bool &&
+        data.isFavorite is bool &&
+        data.imageUrl is string && data.imageUrl.size() <= 500 &&
+        (!('expiryDate' in data) || data.expiryDate == null || (data.expiryDate is string && data.expiryDate.size() <= 40)) &&
+        (!('discountPriceKwd' in data) || data.discountPriceKwd == null || (data.discountPriceKwd is number && data.discountPriceKwd >= 0 && data.discountPriceKwd <= 100000)) &&
+        (!('discountStartIso' in data) || data.discountStartIso == null || (data.discountStartIso is string && data.discountStartIso.size() <= 40)) &&
+        (!('discountEndIso' in data) || data.discountEndIso == null || (data.discountEndIso is string && data.discountEndIso.size() <= 40)) &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProductMedia(data) {
+      return data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 128 && data.productId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.dataUrl is string && data.dataUrl.size() >= 1 && data.dataUrl.size() <= 150000 &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 40 &&
+        data.source in ['upload', 'auto', 'asset'] &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.orderNumber is string && data.orderNumber.size() >= 1 && data.orderNumber.size() <= 40 &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 40)) &&
+        (!('deliveryAddress' in data) || (data.deliveryAddress is string && data.deliveryAddress.size() <= 240)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 400)) &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 60 && data.items[0] is map &&
+        data.totalKwd is number && data.totalKwd >= 0 && data.totalKwd <= 1000000 &&
+        data.hasPrescription is bool &&
+        data.hasControlled is bool &&
+        data.hasFridge is bool &&
+        data.prescriptionRef is string && data.prescriptionRef.size() <= 120 &&
+        data.status in ['pending_rx_review', 'approved', 'preparing', 'completed', 'rejected'] &&
+        (!('reviewNote' in data) || data.reviewNote == null || (data.reviewNote is string && data.reviewNote.size() <= 300)) &&
+        data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 && data.createdByUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100 &&
+        (!('reviewedByName' in data) || data.reviewedByName == null || (data.reviewedByName is string && data.reviewedByName.size() <= 100)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 400 &&
+        data.kind in ['order', 'rx_review', 'system', 'stock'] &&
+        (!('orderId' in data) || data.orderId == null || (data.orderId is string && data.orderId.size() <= 128)) &&
+        data.isRead is bool &&
+        data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 && data.createdByUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        data.userRole in ['owner', 'staff'] &&
+        data.actionType in ['login', 'product_add', 'product_edit', 'product_delete', 'excel_prices', 'excel_discounts', 'ai_box_scan', 'ai_rx_scan', 'order_logged', 'rx_reviewed', 'staff_update', 'settings_update'] &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400 &&
+        data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveMember();
+      allow list: if isActiveMember();
+
+      allow create, update: if isValidId(settingId) && isOwner() &&
+        isValidPharmacySettings(incoming()) &&
+        incoming().keys().hasAll(['appName', 'subtitle', 'themeAccent', 'cardDensity', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['appName', 'subtitle', 'themeAccent', 'cardDensity', 'updatedBy', 'updatedAt']) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isVerified() && (request.auth.uid == uid || isOwner());
+      allow list: if isOwner();
+
+      allow create: if isValidId(uid) && isVerified() &&
+        isValidUserProfile(incoming()) &&
+        incoming().keys().hasAll(['uid', 'displayName', 'username', 'email', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'displayName', 'username', 'email', 'role', 'active', 'whatsappPhone', 'permissions', 'createdAt', 'updatedAt']) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isOwner() ||
+          (
+            request.auth.uid == uid &&
+            incoming().uid == request.auth.uid &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
+            incoming().role == 'staff' &&
+            incoming().active == true &&
+            (!('permissions' in incoming()) || incoming().permissions == null || isSafeDefaultPermissions(incoming().permissions))
+          )
+        );
+
+      allow update: if isValidId(uid) && isVerified() &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'email', 'role', 'active', 'whatsappPhone', 'permissions', 'updatedAt'])) ||
+          (
+            request.auth.uid == uid &&
+            incoming().role == existing().role &&
+            incoming().active == existing().active &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(uid) && isOwner() && uid != request.auth.uid;
+    }
+
+    match /staff_invites/{inviteId} {
+      allow get: if isValidId(inviteId) && isVerified() && (isOwner() || existing().email.lower() == request.auth.token.email.lower());
+      allow list: if isOwner() || (isVerified() && existing().email.lower() == request.auth.token.email.lower());
+
+      allow create: if isValidId(inviteId) && isOwner() &&
+        isValidStaffInvite(incoming()) &&
+        incoming().keys().hasAll(['email', 'username', 'displayName', 'role', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['email', 'username', 'displayName', 'role', 'active', 'whatsappPhone', 'permissions', 'createdBy', 'createdAt', 'updatedAt']) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(inviteId) && isOwner() &&
+        isValidStaffInvite(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'username', 'displayName', 'role', 'active', 'whatsappPhone', 'permissions', 'updatedAt']);
+
+      allow delete: if isValidId(inviteId) && isOwner();
+    }
+
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isActiveMember();
+      allow list: if isActiveMember();
+
+      allow create: if isValidId(productId) && canManageProducts() &&
+        isValidProduct(incoming()) &&
+        incoming().keys().hasAll(['id', 'barcode', 'nameAr', 'nameEn', 'activeIngredient', 'dosageForm', 'category', 'priceKwd', 'stockQty', 'requiresPrescription', 'requiresFridge', 'isFavorite', 'imageUrl', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'barcode', 'nameAr', 'nameEn', 'activeIngredient', 'dosageForm', 'category', 'dispensingType', 'priceKwd', 'stockQty', 'requiresPrescription', 'requiresFridge', 'isFavorite', 'imageUrl', 'expiryDate', 'discountPriceKwd', 'discountStartIso', 'discountEndIso', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        incoming().id == productId &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(productId) && isActiveMember() &&
+        isValidProduct(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (
+          (canEditPricesOrProducts() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'barcode', 'nameAr', 'nameEn', 'activeIngredient', 'dosageForm', 'category', 'dispensingType',
+            'priceKwd', 'stockQty', 'requiresPrescription', 'requiresFridge', 'isFavorite',
+            'imageUrl', 'expiryDate', 'discountPriceKwd', 'discountStartIso', 'discountEndIso', 'updatedBy', 'updatedAt'
+          ])) ||
+          (isActiveMember() && incoming().diff(existing()).affectedKeys().hasOnly(['isFavorite', 'updatedBy', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(productId) && canManageProducts();
+    }
+
+    match /product_media/{productId} {
+      allow get: if isValidId(productId) && isActiveMember();
+      allow list: if isActiveMember();
+
+      allow create: if isValidId(productId) && canEditPricesOrProducts() &&
+        isValidProductMedia(incoming()) &&
+        incoming().keys().hasAll(['productId', 'dataUrl', 'mimeType', 'source', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['productId', 'dataUrl', 'mimeType', 'source', 'updatedBy', 'updatedAt']) &&
+        incoming().productId == productId &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(productId) && canEditPricesOrProducts() &&
+        isValidProductMedia(incoming()) &&
+        incoming().productId == existing().productId &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['dataUrl', 'mimeType', 'source', 'updatedBy', 'updatedAt']);
+
+      allow delete: if isValidId(productId) && canEditPricesOrProducts();
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isActiveMember();
+      allow list: if isActiveMember();
+
+      allow create: if isValidId(orderId) && isActiveMember() &&
+        isValidOrder(incoming()) &&
+        incoming().keys().hasAll(['orderNumber', 'customerName', 'customerPhone', 'deliveryAddress', 'notes', 'items', 'totalKwd', 'hasPrescription', 'hasControlled', 'hasFridge', 'prescriptionRef', 'status', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['orderNumber', 'customerName', 'customerPhone', 'deliveryAddress', 'notes', 'items', 'totalKwd', 'hasPrescription', 'hasControlled', 'hasFridge', 'prescriptionRef', 'status', 'reviewNote', 'createdByUid', 'createdByName', 'reviewedByName', 'createdAt', 'updatedAt']) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(orderId) && isActiveMember() &&
+        isValidOrder(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewNote', 'reviewedByName', 'updatedAt']);
+
+      allow delete: if isValidId(orderId) && isOwner();
+    }
+
+    match /app_notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isActiveMember();
+      allow list: if isActiveMember();
+
+      allow create: if isValidId(notificationId) && isActiveMember() &&
+        isValidNotification(incoming()) &&
+        incoming().keys().hasAll(['title', 'body', 'kind', 'isRead', 'createdByUid', 'createdAt']) &&
+        incoming().keys().hasOnly(['title', 'body', 'kind', 'orderId', 'isRead', 'createdByUid', 'createdAt']) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if isValidId(notificationId) && isActiveMember() &&
+        isValidNotification(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+
+      allow delete: if isValidId(notificationId) && isOwner();
+    }
+
+    match /activity_logs/{logId} {
+      allow get: if isValidId(logId) && canViewLogs();
+      allow list: if canViewLogs();
+
+      allow create: if isValidId(logId) && isActiveMember() &&
+        isValidActivityLog(incoming()) &&
+        incoming().keys().hasAll(['userId', 'userName', 'userRole', 'actionType', 'summary', 'createdAt']) &&
+        incoming().keys().hasOnly(['userId', 'userName', 'userRole', 'actionType', 'summary', 'createdAt']) &&
+        incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+  }
+}
