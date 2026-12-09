@@ -19,7 +19,55 @@ const ai = new GoogleGenAI({
   },
 });
 
-const GEMINI_MODEL = 'gemini-4-hydrogen';
+const PRIMARY_GEMINI_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.toLowerCase().includes('quota') ||
+    msg.toLowerCase().includes('rate limit')
+  );
+}
+
+async function generateWithQuotaFallback(
+  params: Omit<Parameters<typeof ai.models.generateContent>[0], 'model'>,
+) {
+  try {
+    return await ai.models.generateContent({
+      ...params,
+      model: PRIMARY_GEMINI_MODEL,
+    });
+  } catch (err) {
+    if (isQuotaError(err)) {
+      return await ai.models.generateContent({
+        ...params,
+        model: FALLBACK_GEMINI_MODEL,
+      });
+    }
+    throw err;
+  }
+}
+
+function sendAiErrorResponse(
+  res: express.Response,
+  error: unknown,
+  fallbackMessage: string,
+) {
+  if (isQuotaError(error)) {
+    return res.status(429).json({
+      error:
+        'تم الوصول للحد اليومي المجاني لخدمة الذكاء الاصطناعي مؤقتاً. يمكنك استخدام قارئ الباركود الفوري أو البحث المباشر بالاسم دون أي قيود، وإعادة المحاولة لاحقاً.',
+      quotaExceeded: true,
+    });
+  }
+  const raw = error instanceof Error ? error.message : '';
+  const safeMsg =
+    raw && !raw.startsWith('{') && raw.length < 180 ? raw : fallbackMessage;
+  return res.status(500).json({ error: safeMsg });
+}
 
 function stripDataUrlPrefix(base64OrDataUrl: string, fallbackMime = 'image/jpeg') {
   const match = base64OrDataUrl.match(/^data:([^;]+);base64,(.*)$/);
@@ -29,7 +77,17 @@ function stripDataUrlPrefix(base64OrDataUrl: string, fallbackMime = 'image/jpeg'
   return { mimeType: fallbackMime, data: base64OrDataUrl };
 }
 
-async function fetchImageAsDataUrl(imageUrl: string): Promise<{ dataUrl: string; mimeType: string } | null> {
+async function fetchImageAsDataUrl(
+  imageUrl: string,
+): Promise<{ dataUrl: string; mimeType: string } | null> {
+  if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) return null;
+  if (
+    /(placeholder|no[-_]?image|default[-_]?img|avatar|logo|icon|svg|diagram|formula|struct|molecule)/i.test(
+      imageUrl,
+    )
+  ) {
+    return null;
+  }
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 7000);
@@ -51,122 +109,106 @@ async function fetchImageAsDataUrl(imageUrl: string): Promise<{ dataUrl: string;
       return null;
     }
     const arrayBuf = await res.arrayBuffer();
-    // Base64 expands by ~4/3; keep raw bytes <= 108KB so dataUrl stays strictly < 149KB Firestore rules cap
-    if (arrayBuf.byteLength < 800 || arrayBuf.byteLength > 108_000) {
+    if (arrayBuf.byteLength < 1200 || arrayBuf.byteLength > 750_000) {
       return null;
     }
     const base64 = Buffer.from(arrayBuf).toString('base64');
     const dataUrl = `data:${mimeType};base64,${base64}`;
-    if (dataUrl.length > 148_500) return null;
+    if (dataUrl.length > 1_020_000) return null;
     return { dataUrl, mimeType };
   } catch {
     return null;
   }
 }
 
-const IMAGE_CACHE_TTL_MS = 15 * 60 * 1000;
+const IMAGE_CACHE_TTL_MS = 30 * 60 * 1000;
 const imageLookupCache = new Map<
   string,
   { expiresAt: number; result: { dataUrl: string; mimeType: string; source: 'auto' } | null }
 >();
 
-let wikimediaQueue: Promise<void> = Promise.resolve();
-let lastWikimediaCallMs = 0;
-
-async function runWikimediaSerialized<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = wikimediaQueue;
-  let release!: () => void;
-  wikimediaQueue = new Promise<void>((res) => {
-    release = res;
-  });
-  await prev;
-  try {
-    const waitMs = Math.max(0, lastWikimediaCallMs + 320 - Date.now());
-    if (waitMs > 0) {
-      await new Promise((r) => setTimeout(r, waitMs));
-    }
-    lastWikimediaCallMs = Date.now();
-    return await fn();
-  } finally {
-    release();
-  }
-}
-
-function stableHash(str: string): number {
-  let h = 0;
-  for (let i = 0; i < str.length; i++) {
-    h = (h * 31 + str.charCodeAt(i)) >>> 0;
-  }
-  return h;
-}
-
-function extractSearchTerms(
-  queryName: string,
-  nameAr?: string,
-  activeIngredient?: string,
-): {
+function extractExactBoxTerms(queryName: string): {
   cleanedEn: string;
   shortBrand: string;
-  brandTokens: string[];
-  cleanedIng: string;
-  arTerm: string;
+  firstBrandWord: string;
+  matchTokens: string[];
 } {
   const cleanedEn = queryName
     .replace(/\([^)]*\)/g, ' ')
+    .replace(/\bglycerine\b/gi, 'glycerin')
+    .replace(/\bamoxycillin\b/gi, 'amoxicillin')
+    .replace(/\bsupp\.?\b/gi, 'suppository')
+    .replace(/\b(pediat\.?|paed\.?|pediatric|adult)\b/gi, ' ')
     .replace(
-      /\b\d+(\.\d+)?\s*(mg|mcg|g|ml|iu|ui|%|u\/ml|tabs?|tablets?|caps?|capsules?|softgels?|syrup|cream|lotion|gel|drops?|inhaler|mdi|pens?|pre-?filled|film-?coated)\b/gi,
+      /\b\d+(\.\d+)?\s*(mg|mcg|g|ml|iu|ui|%|u\/ml|s|tabs?|tablets?|caps?|capsules?|caplets?|softgels?|syrup|suspension|solution|cream|lotion|gel|drops?|inhaler|mdi|pens?|pre-?filled|film-?coated|sachets?|vials?|ampoules?)\b/gi,
       ' ',
     )
-    .replace(/\b(tablets?|capsules?|softgels?|pre-?filled|film-?coated|pen|pens|mdi)\b/gi, ' ')
+    .replace(
+      /\b(oral|suspension|solution|tablets?|capsules?|caplets?|softgels?|pre-?filled|film-?coated|sachets?|vials?|ampoules?|pet\s*bottle|glass\s*bottle|bottle|pen|pens|mdi|evohaler|turbuhaler|turbohaler|diskus|handihaler|respimat|kwikpen|flexpen|ellipta|accuhaler|autohaler|easibreathe|nexthaler|breezhaler)\b/gi,
+      ' ',
+    )
+    .replace(/[^a-zA-Z0-9\s-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
   const words = cleanedEn.split(' ').filter((w) => w.length >= 2);
   const shortBrand = words.slice(0, 2).join(' ').trim() || cleanedEn;
-  const brandTokens = words
+  const firstBrandWord = words[0] || '';
+  const matchTokens = words
+    .slice(0, 2)
     .map((w) => w.toLowerCase())
-    .filter((w) => !['extra', 'plus', 'forte', 'cream', 'gel', 'drops', 'oral', 'dermatological'].includes(w));
+    .filter((w) => w.length >= 3);
 
-  const cleanedIng = (activeIngredient || '')
-    .split(/[+,/]/)[0]
-    .replace(/\([^)]*\)/g, ' ')
-    .replace(/\b\d+(\.\d+)?\s*(mg|mcg|g|ml|iu|ui)\b/gi, ' ')
-    .replace(/\b(hydrochloride|sodium|sulfate|potassium|acid|anhydrous)\b/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  return {
-    cleanedEn,
-    shortBrand,
-    brandTokens,
-    cleanedIng,
-    arTerm: (nameAr || '').trim(),
-  };
+  return { cleanedEn, shortBrand, firstBrandWord, matchTokens };
 }
 
-function isBadWikimediaTitle(titleLower: string): boolean {
-  return /(structure|skeletal|formula|molecule|synthesis|\b3d\b|pdb=|xtal|balls|sticks|enantiomer|bioart|chart|graph|diagram|cost|price|wikicon|ansprache|tutorial|ambient advertising|column|station|monkey|portrait|person|hospital|building|street|logo|icon|map|stamp|free-issue|\.pdf|\.svg|pill_?symbol|pharmacy_?sign)/i.test(
-    titleLower,
-  );
-}
-
-function isBadDailyMedMediaName(nameLower: string): boolean {
-  return /(struct|formula|before-after|ifu|figure|table|remedy_label|spl-graphic|medguide|ppi-)/i.test(
-    nameLower,
-  );
-}
-
-async function searchOpenFacts(
-  host: 'world.openbeautyfacts.org' | 'world.openfoodfacts.org',
-  term: string,
-  requiredTokens: string[],
-  candidateOffset: number,
+async function lookupBarcodeUpcItemDb(
+  cleanBarcode: string,
 ): Promise<{ dataUrl: string; mimeType: string; source: 'auto' } | null> {
-  if (!term || term.length < 2) return null;
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(
+      `https://api.upcitemdb.com/prod/trial/lookup?upc=${encodeURIComponent(cleanBarcode)}`,
+      {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'SaydaliyatiPharmacy/1.0 (https://saydaliyati.app)',
+          Accept: 'application/json',
+        },
+      },
+    );
+    clearTimeout(timeout);
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      items?: Array<{ title?: string; images?: string[] }>;
+    };
+    const imgs = json.items?.[0]?.images || [];
+    for (const src of imgs.slice(0, 4)) {
+      const loaded = await fetchImageAsDataUrl(src);
+      if (loaded) return { ...loaded, source: 'auto' };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+type OpenFactsHost =
+  | 'world.openproductsfacts.org'
+  | 'world.openbeautyfacts.org'
+  | 'world.openfoodfacts.org';
+
+async function searchOpenFactsBoxOnly(
+  host: OpenFactsHost,
+  term: string,
+  matchTokens: string[],
+): Promise<{ dataUrl: string; mimeType: string; source: 'auto' } | null> {
+  if (!term || term.length < 3 || matchTokens.length === 0) return null;
   try {
     const url = `https://${host}/cgi/search.pl?search_terms=${encodeURIComponent(term)}&search_simple=1&action=process&json=1&page_size=8`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+    const timeout = setTimeout(() => controller.abort(), 7000);
     const res = await fetch(url, {
       signal: controller.signal,
       headers: {
@@ -185,200 +227,101 @@ async function searchOpenFacts(
         image_small_url?: string;
       }>;
     };
+
+    const requiredSubset = matchTokens.slice(0, 2);
     const candidates = (json.products || []).filter((prod) => {
       const src = prod.image_front_small_url || prod.image_small_url;
       if (!src) return false;
-      if (requiredTokens.length === 0) return true;
       const hay = `${prod.product_name || ''} ${prod.brands || ''}`.toLowerCase();
-      return requiredTokens.some((tok) => tok.length >= 3 && hay.includes(tok));
+      return requiredSubset.every((tok) => hay.includes(tok));
     });
-    if (candidates.length === 0) return null;
-    const startIdx = candidateOffset % candidates.length;
-    for (let i = 0; i < Math.min(3, candidates.length); i++) {
-      const pick = candidates[(startIdx + i) % candidates.length];
+
+    for (const pick of candidates.slice(0, 3)) {
       const src = pick.image_front_small_url || pick.image_small_url;
       if (!src) continue;
       const loaded = await fetchImageAsDataUrl(src);
       if (loaded) return { ...loaded, source: 'auto' };
     }
   } catch {
-    // continue
+    // ignore
   }
   return null;
 }
 
-async function searchDailyMed(
+async function searchDailyMedBoxOnly(
   term: string,
-  candidateOffset: number,
+  matchTokens: string[],
 ): Promise<{ dataUrl: string; mimeType: string; source: 'auto' } | null> {
-  if (!term || term.length < 3) return null;
+  if (!term || term.length < 3 || matchTokens.length === 0) return null;
   try {
-    const splUrl = `https://dailymed.nlm.nih.gov/dailymed/services/v2/spls.json?drug_name=${encodeURIComponent(term)}&pagesize=4`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(splUrl, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'SaydaliyatiPharmacy/1.0 (https://saydaliyati.app)' },
-    });
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    const splRes = await fetch(
+      `https://dailymed.nlm.nih.gov/dailymed/services/v2/spls.json?drug_name=${encodeURIComponent(term)}&page=1&pagesize=4`,
+      {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'SaydaliyatiPharmacy/1.0 (https://saydaliyati.app)' },
+      },
+    );
     clearTimeout(timeout);
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
+    if (!splRes.ok) return null;
+    const splJson = (await splRes.json()) as {
       data?: Array<{ setid?: string; title?: string }>;
     };
-    const spls = (json.data || []).filter((d) => Boolean(d.setid));
-    if (spls.length === 0) return null;
 
-    const allMediaUrls: string[] = [];
-    for (const spl of spls.slice(0, 3)) {
+    const requiredSubset = matchTokens.slice(0, 2);
+    const matchingSpls = (splJson.data || []).filter((spl) => {
+      const titleLower = (spl.title || '').toLowerCase();
+      return spl.setid && requiredSubset.every((tok) => titleLower.includes(tok));
+    });
+
+    for (const spl of matchingSpls.slice(0, 2)) {
       try {
         const mCtrl = new AbortController();
-        const mTimeout = setTimeout(() => mCtrl.abort(), 4500);
-        const mRes = await fetch(
+        const mTimeout = setTimeout(() => mCtrl.abort(), 5000);
+        const mediaRes = await fetch(
           `https://dailymed.nlm.nih.gov/dailymed/services/v2/spls/${spl.setid}/media.json`,
-          { signal: mCtrl.signal },
+          {
+            signal: mCtrl.signal,
+            headers: { 'User-Agent': 'SaydaliyatiPharmacy/1.0 (https://saydaliyati.app)' },
+          },
         );
         clearTimeout(mTimeout);
-        if (!mRes.ok) continue;
-        const mJson = (await mRes.json()) as {
+        if (!mediaRes.ok) continue;
+        const mediaJson = (await mediaRes.json()) as {
           data?: { media?: Array<{ name?: string; url?: string }> };
         };
-        const valid = (mJson.data?.media || []).filter((m) => {
-          const n = (m.name || '').toLowerCase();
-          return (
-            Boolean(m.url) &&
-            /\.(jpg|jpeg|png)$/i.test(n) &&
-            !isBadDailyMedMediaName(n)
-          );
+        const files = (mediaJson.data?.media || []).filter((f) => {
+          const n = (f.name || '').toLowerCase();
+          if (!f.url || /\.(pdf|gif)$/i.test(n)) return false;
+          if (
+            /(structure|table|chart|fig|formula|molecule|rxonly|barcode|logo|icon|image-0|pill|tablet|capsule|split)/i.test(
+              n,
+            )
+          ) {
+            return false;
+          }
+          return true;
         });
-        valid.sort((a, b) => {
-          const score = (n: string) =>
-            /(carton|box|pack|gel|pen|inhaler|cream|tablet|cap|day|night)/i.test(n)
-              ? 2
-              : /01\.(jpg|jpeg|png)$/i.test(n)
-                ? 1
-                : 0;
-          return score(b.name || '') - score(a.name || '');
+
+        // Prefer carton / box / front packaging files first
+        files.sort((a, b) => {
+          const score = (name = '') => {
+            const l = name.toLowerCase();
+            if (/(carton|box|pkg|package|front|outer|bottle|tube|pdp)/i.test(l)) return 3;
+            if (requiredSubset.some((tok) => l.includes(tok))) return 2;
+            return 1;
+          };
+          return score(b.name) - score(a.name);
         });
-        for (const m of valid.slice(0, 3)) {
-          if (m.url) allMediaUrls.push(m.url);
+
+        for (const f of files.slice(0, 2)) {
+          if (!f.url) continue;
+          const loaded = await fetchImageAsDataUrl(f.url);
+          if (loaded) return { ...loaded, source: 'auto' };
         }
       } catch {
         // continue
-      }
-    }
-
-    if (allMediaUrls.length === 0) return null;
-    const start = candidateOffset % allMediaUrls.length;
-    for (let i = 0; i < Math.min(4, allMediaUrls.length); i++) {
-      const url = allMediaUrls[(start + i) % allMediaUrls.length];
-      const loaded = await fetchImageAsDataUrl(url);
-      if (loaded) return { ...loaded, source: 'auto' };
-    }
-  } catch {
-    // continue
-  }
-  return null;
-}
-
-async function searchWikimediaCommons(
-  term: string,
-  brandTokens: string[],
-  candidateOffset: number,
-): Promise<{ dataUrl: string; mimeType: string; source: 'auto' } | null> {
-  if (!term || term.length < 3) return null;
-  try {
-    const txt = await runWikimediaSerialized(async () => {
-      const searchUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=8&gsrsearch=${encodeURIComponent(`${term} filetype:bitmap`)}&prop=imageinfo&iiprop=url|mime&iiurlwidth=260&format=json`;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
-      const res = await fetch(searchUrl, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'SaydaliyatiPharmacy/1.0 (https://saydaliyati.app; support@saydaliyati.app)',
-        },
-      });
-      clearTimeout(timeout);
-      if (!res.ok) return '';
-      return await res.text();
-    });
-
-    if (!txt || !txt.startsWith('{')) return null;
-    const json = JSON.parse(txt) as {
-      query?: {
-        pages?: Record<
-          string,
-          {
-            title?: string;
-            imageinfo?: Array<{ thumburl?: string; url?: string; mime?: string }>;
-          }
-        >;
-      };
-    };
-
-    const pages = Object.values(json.query?.pages || [])
-      .map((page) => {
-        const info = page.imageinfo?.[0];
-        const title = (page.title || '').toLowerCase();
-        const mime = (info?.mime || '').toLowerCase();
-        const imgUrl = info?.thumburl || info?.url || '';
-        const isValidMime =
-          mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp';
-        let score = 0;
-        if (/(box|pack|carton|tbl|tab|tablet|cap|inj|pen|inhaler|cream|gel|bottle|syrup|blister)/i.test(title)) {
-          score += 3;
-        }
-        if (brandTokens.some((tok) => tok.length >= 3 && title.includes(tok))) {
-          score += 2;
-        }
-        return { title, isValidMime, imgUrl, score };
-      })
-      .filter((p) => p.isValidMime && Boolean(p.imgUrl) && !isBadWikimediaTitle(p.title))
-      .sort((a, b) => b.score - a.score);
-
-    if (pages.length === 0) return null;
-    const start = candidateOffset % Math.min(3, pages.length);
-    for (let i = 0; i < Math.min(3, pages.length); i++) {
-      const pick = pages[(start + i) % Math.min(3, pages.length)];
-      const loaded = await fetchImageAsDataUrl(pick.imgUrl);
-      if (loaded) return { ...loaded, source: 'auto' };
-    }
-  } catch {
-    // continue
-  }
-  return null;
-}
-
-async function searchWikipediaPageImage(
-  term: string,
-): Promise<{ dataUrl: string; mimeType: string; source: 'auto' } | null> {
-  if (!term || term.length < 3) return null;
-  try {
-    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrlimit=3&gsrsearch=${encodeURIComponent(term)}&prop=pageimages&pithumbsize=260&format=json`;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4500);
-    const res = await fetch(wikiUrl, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'SaydaliyatiPharmacy/1.0 (https://saydaliyati.app; support@saydaliyati.app)',
-      },
-    });
-    clearTimeout(timeout);
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      query?: {
-        pages?: Record<string, { thumbnail?: { source?: string } }>;
-      };
-    };
-    const pages = Object.values(json.query?.pages || {});
-    for (const page of pages) {
-      const src = page.thumbnail?.source;
-      if (
-        src &&
-        !src.includes('.svg') &&
-        !isBadWikimediaTitle(src.toLowerCase())
-      ) {
-        const loaded = await fetchImageAsDataUrl(src);
-        if (loaded) return { ...loaded, source: 'auto' };
       }
     }
   } catch {
@@ -387,85 +330,104 @@ async function searchWikipediaPageImage(
   return null;
 }
 
+/**
+ * Strict Commercial Product Box Packaging Lookup ONLY:
+ * Searches exact EAN/UPC barcode and exact commercial brand packaging
+ * across OpenProductsFacts (medicines/OTC), OpenBeautyFacts (skincare),
+ * OpenFoodFacts (vitamins/supplements), UPCitemdb, and verified DailyMed cartons.
+ */
 async function lookupMedicineImage(
   queryName: string,
-  activeIngredient?: string,
-  nameAr?: string,
+  _activeIngredient?: string,
+  _nameAr?: string,
   barcode?: string,
   forceRefresh = false,
 ): Promise<{ dataUrl: string; mimeType: string; source: 'auto' } | null> {
-  const cacheKey = `${queryName.toLowerCase()}|${(activeIngredient || '').toLowerCase()}|${(barcode || '').trim()}`;
+  const cacheKey = `${queryName.toLowerCase()}|${(barcode || '').trim()}`;
   const cached = imageLookupCache.get(cacheKey);
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
     return cached.result;
   }
 
-  const candidateOffset =
-    stableHash(`${queryName}|${nameAr || ''}`) + (forceRefresh ? 1 : 0);
-  const { cleanedEn, shortBrand, brandTokens, cleanedIng, arTerm } =
-    extractSearchTerms(queryName, nameAr, activeIngredient);
-
   let found: { dataUrl: string; mimeType: string; source: 'auto' } | null = null;
 
-  // 1. Exact retail EAN/UPC barcode lookup on OpenBeautyFacts / OpenFoodFacts
+  // 1. Exact retail EAN/UPC barcode lookup in parallel across all 3 Open*Facts hosts + UPCitemdb
   const cleanBarcode = (barcode || '').replace(/\D+/g, '');
   if (cleanBarcode.length >= 8 && cleanBarcode.length <= 14) {
-    for (const host of ['world.openbeautyfacts.org', 'world.openfoodfacts.org'] as const) {
-      try {
-        const bRes = await fetch(`https://${host}/api/v2/product/${cleanBarcode}.json`, {
-          headers: { 'User-Agent': 'SaydaliyatiPharmacy/1.0 (https://saydaliyati.app)' },
-        });
-        if (bRes.ok) {
+    const hosts: OpenFactsHost[] = [
+      'world.openproductsfacts.org',
+      'world.openbeautyfacts.org',
+      'world.openfoodfacts.org',
+    ];
+    const barcodeHits = await Promise.all(
+      hosts.map(async (host) => {
+        try {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 5000);
+          const bRes = await fetch(`https://${host}/api/v2/product/${cleanBarcode}.json`, {
+            signal: controller.signal,
+            headers: { 'User-Agent': 'SaydaliyatiPharmacy/1.0 (https://saydaliyati.app)' },
+          });
+          clearTimeout(timeout);
+          if (!bRes.ok) return null;
           const bJson = (await bRes.json()) as {
-            status?: number;
             product?: { image_front_small_url?: string; image_small_url?: string };
           };
           const src =
             bJson.product?.image_front_small_url || bJson.product?.image_small_url;
-          if (src) {
-            const loaded = await fetchImageAsDataUrl(src);
-            if (loaded) {
-              found = { ...loaded, source: 'auto' };
-              break;
-            }
-          }
+          if (!src) return null;
+          const loaded = await fetchImageAsDataUrl(src);
+          return loaded ? { ...loaded, source: 'auto' as const } : null;
+        } catch {
+          return null;
         }
-      } catch {
-        // continue
-      }
-    }
+      }),
+    );
+    found = barcodeHits.find(Boolean) || (await lookupBarcodeUpcItemDb(cleanBarcode));
   }
 
-  // 2. Brand-level lookup (OpenBeautyFacts / OpenFoodFacts -> DailyMed -> Wikimedia Commons)
-  const brandQueries = Array.from(new Set([shortBrand, cleanedEn].filter((q) => q.length >= 2)));
-  for (const term of brandQueries) {
-    if (found) break;
-    found =
-      (await searchOpenFacts('world.openbeautyfacts.org', term, brandTokens, candidateOffset)) ||
-      (await searchOpenFacts('world.openfoodfacts.org', term, brandTokens, candidateOffset)) ||
-      (await searchDailyMed(term, candidateOffset)) ||
-      (await searchWikimediaCommons(term, brandTokens, candidateOffset));
-  }
-
-  // 3. Active ingredient pharmaceutical lookup (DailyMed -> Wikimedia packaging -> OBF/OFF -> Wikipedia)
-  if (!found && cleanedIng.length >= 3) {
-    const ingTokens = cleanedIng
-      .toLowerCase()
-      .split(' ')
-      .filter((w) => w.length >= 3);
-    found =
-      (await searchDailyMed(cleanedIng, candidateOffset)) ||
-      (await searchWikimediaCommons(`${cleanedIng} tablets`, ingTokens, candidateOffset)) ||
-      (await searchWikimediaCommons(cleanedIng, ingTokens, candidateOffset)) ||
-      (await searchOpenFacts('world.openbeautyfacts.org', cleanedIng, ingTokens, candidateOffset)) ||
-      (await searchOpenFacts('world.openfoodfacts.org', cleanedIng, ingTokens, candidateOffset));
-  }
-
-  // 4. Final fallback: Arabic name / Wikipedia page image
+  // 2. Parallel strict commercial box lookup across OpenProductsFacts + OpenBeautyFacts + OpenFoodFacts
   if (!found) {
-    for (const term of [shortBrand, cleanedIng, arTerm].filter((t) => t.length >= 3)) {
-      found = await searchWikipediaPageImage(term);
+    const effectiveName =
+      /[a-zA-Z]{3,}/.test(queryName)
+        ? queryName
+        : /[a-zA-Z]{3,}/.test(_activeIngredient || '')
+          ? (_activeIngredient || '').trim()
+          : queryName;
+    const { cleanedEn, shortBrand, firstBrandWord, matchTokens } =
+      extractExactBoxTerms(effectiveName);
+    const queries = Array.from(
+      new Set([shortBrand, cleanedEn].filter((q) => q.length >= 3)),
+    );
+    for (const term of queries) {
       if (found) break;
+      const results = await Promise.all([
+        searchOpenFactsBoxOnly('world.openproductsfacts.org', term, matchTokens),
+        searchOpenFactsBoxOnly('world.openbeautyfacts.org', term, matchTokens),
+        searchOpenFactsBoxOnly('world.openfoodfacts.org', term, matchTokens),
+      ]);
+      found = results.find(Boolean) || null;
+    }
+
+    // 3. Verified DailyMed commercial carton/bottle packaging fallback (strict title & filename check)
+    if (!found && cleanedEn.length >= 3) {
+      found =
+        (await searchDailyMedBoxOnly(cleanedEn, matchTokens)) ||
+        (shortBrand !== cleanedEn
+          ? await searchDailyMedBoxOnly(shortBrand, matchTokens)
+          : null);
+    }
+
+    // 4. Single core brand fallback (e.g. "Ventolin Evohaler" -> "Ventolin" matched cleanly in title)
+    if (!found && firstBrandWord.length >= 5 && firstBrandWord.toLowerCase() !== shortBrand.toLowerCase()) {
+      const singleToken = [firstBrandWord.toLowerCase()];
+      const results = await Promise.all([
+        searchOpenFactsBoxOnly('world.openproductsfacts.org', firstBrandWord, singleToken),
+        searchOpenFactsBoxOnly('world.openbeautyfacts.org', firstBrandWord, singleToken),
+        searchOpenFactsBoxOnly('world.openfoodfacts.org', firstBrandWord, singleToken),
+        searchDailyMedBoxOnly(firstBrandWord, singleToken),
+      ]);
+      found = results.find(Boolean) || null;
     }
   }
 
@@ -499,8 +461,7 @@ async function startServer() {
       }
 
       const parsed = stripDataUrlPrefix(imageBase64, mimeType || 'image/jpeg');
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+      const response = await generateWithQuotaFallback({
         contents: {
           parts: [
             {
@@ -539,8 +500,7 @@ async function startServer() {
       return res.json(payload);
     } catch (error) {
       console.error('Error in /api/ai/scan-box:', error);
-      const message = error instanceof Error ? error.message : 'تعذر تحليل صورة العلبة.';
-      return res.status(500).json({ error: message });
+      return sendAiErrorResponse(res, error, 'تعذر تحليل صورة العلبة.');
     }
   });
 
@@ -559,8 +519,7 @@ async function startServer() {
       }
 
       const parsed = stripDataUrlPrefix(imageBase64, mimeType || 'image/jpeg');
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+      const response = await generateWithQuotaFallback({
         contents: {
           parts: [
             {
@@ -631,12 +590,11 @@ async function startServer() {
       return res.json(payload);
     } catch (error) {
       console.error('Error in /api/ai/analyze-prescription:', error);
-      const message = error instanceof Error ? error.message : 'تعذر تحليل الوصفة الطبية.';
-      return res.status(500).json({ error: message });
+      return sendAiErrorResponse(res, error, 'تعذر تحليل الوصفة الطبية.');
     }
   });
 
-  // 3. Smart AI Excel Column Auto-Mapper
+  // 3. Smart AI Excel Column Auto-Mapper (supports both Cost Price and Public Selling Price)
   app.post('/api/ai/map-excel-columns', async (req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
@@ -654,15 +612,14 @@ async function startServer() {
         return res.status(400).json({ error: 'قائمة أعمدة الملف غير متوفرة.' });
       }
 
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+      const response = await generateWithQuotaFallback({
         contents: JSON.stringify({
           headers,
           sampleRows: (sampleRows || []).slice(0, 3),
         }),
         config: {
           systemInstruction:
-            'You are a pharmacy data engineer. Given an Excel/CSV header list and up to 3 sample rows, map each target pharmacy field strictly to the exact matching header string from the provided headers list (or empty string "" if not present in headers). Target fields: nameAr (Arabic item name or general Arabic/bilingual name), nameEn (English item name), activeIngredient (generic/scientific name), barcode (EAN/UPC/SKU/code), priceKwd (unit selling price), stockQty (stock/quantity/balance), expiryDate (expiry/exp date), dosageForm (form e.g. tablets/syrup), category (department/category), dispensing (OTC/Rx/controlled flag), requiresFridge (fridge/cold chain flag), imageUrl (photo URL). Never invent header names not present in headers.',
+            'You are a pharmacy data engineer. Map each target pharmacy field strictly to the exact header string from headers (or "" if absent). Distinctly separate costPriceKwd (Cost_Price_KD / supplier / company cost / wholesale cost) from priceKwd (public retail selling price). Never map a Cost_Price column into priceKwd.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -671,6 +628,7 @@ async function startServer() {
               nameEn: { type: Type.STRING },
               activeIngredient: { type: Type.STRING },
               barcode: { type: Type.STRING },
+              costPriceKwd: { type: Type.STRING },
               priceKwd: { type: Type.STRING },
               stockQty: { type: Type.STRING },
               expiryDate: { type: Type.STRING },
@@ -685,6 +643,7 @@ async function startServer() {
               'nameEn',
               'activeIngredient',
               'barcode',
+              'costPriceKwd',
               'priceKwd',
               'stockQty',
               'expiryDate',
@@ -702,11 +661,11 @@ async function startServer() {
       return res.json(payload);
     } catch (error) {
       console.error('Error in /api/ai/map-excel-columns:', error);
-      return res.status(500).json({ error: 'تعذر مطابقة الأعمدة بالذكاء الاصطناعي.' });
+      return sendAiErrorResponse(res, error, 'تعذر مطابقة الأعمدة بالذكاء الاصطناعي.');
     }
   });
 
-  // 4. Smart AI Pharmaceutical Classifier (OTC / Prescription / Controlled + 2C-8C Fridge + Category)
+  // 4. Smart AI Pharmaceutical Classifier
   app.post('/api/ai/classify-medicines', async (req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
@@ -730,12 +689,11 @@ async function startServer() {
       }
 
       const batch = items.slice(0, 40);
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+      const response = await generateWithQuotaFallback({
         contents: `Classify these pharmacy catalog items:\n${JSON.stringify({ items: batch })}`,
         config: {
           systemInstruction:
-            'You are a licensed Kuwait clinical pharmacist classifying inventory items. For each item in items, return index (same integer), dispensingType ("otc" for non-prescription OTC/vitamins/skincare/antacids; "prescription" for antibiotics, antidiabetics, insulins, antihypertensives, hormonal or ophthalmic Rx items; "controlled" for schedule-regulated Rx medications such as pregabalin, gabapentin, benzodiazepines, or schedule pain analgesics), requiresFridge (boolean true ONLY for 2C-8C cold-chain biologics, insulins, GLP-1 pens, vaccines, or refrigerated eye drops), category ("medicines" | "skincare" | "vitamins" | "other"), and a brief Arabic reasonAr.',
+            'You are a licensed Kuwait clinical pharmacist classifying inventory items. For each item in items, return index (same integer), dispensingType ("otc" | "prescription" | "controlled"), requiresFridge (boolean true ONLY for 2C-8C cold-chain biologics, insulins, GLP-1 pens, vaccines, or refrigerated eye drops), category ("medicines" | "skincare" | "vitamins" | "other"), and a brief Arabic reasonAr.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -766,12 +724,11 @@ async function startServer() {
       return res.json({ classifications: parsed.classifications || [] });
     } catch (error) {
       console.error('Error in /api/ai/classify-medicines:', error);
-      const detail = error instanceof Error ? error.message : 'تعذر تصنيف الأصناف دوائياً عبر الذكاء الاصطناعي.';
-      return res.status(500).json({ error: detail });
+      return sendAiErrorResponse(res, error, 'تعذر تصنيف الأصناف دوائياً عبر الذكاء الاصطناعي.');
     }
   });
 
-  // 5. Automatic Real Medicine Box Image Lookup
+  // 5. Strict Commercial Product Box Packaging Lookup
   app.post('/api/medicine-image/lookup', async (req, res) => {
     try {
       const { nameEn, nameAr, activeIngredient, barcode, forceRefresh } = req.body as {
@@ -781,8 +738,8 @@ async function startServer() {
         barcode?: string;
         forceRefresh?: boolean;
       };
-      const queryTerm = (nameEn || nameAr || activeIngredient || '').trim();
-      if (!queryTerm) {
+      const queryTerm = (nameEn || nameAr || '').trim();
+      if (!queryTerm && !barcode) {
         return res.json({ found: false });
       }
       const result = await lookupMedicineImage(
@@ -807,15 +764,109 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const swKillSwitch = `
+self.addEventListener('install', () => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll({ type: 'window' });
+    for (const client of clients) {
+      client.navigate(client.url);
+    }
+  })());
+});
+`;
+    app.get(['/sw.js', '/dev-dist/sw.js'], (_req, res) => {
+      res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.type('application/javascript').send(swKillSwitch);
+    });
+
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript').send(`
+const sheetsMap = new Map();
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== '.' && url[0] !== '/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return \`\${pathname}?\${queryToInject}\${search ? '&' + search.slice(1) : ''}\${hash || ''}\`;
+}
+export class ErrorOverlay extends HTMLElement {
+  close() { this.remove(); }
+}
+`);
+    });
+
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
+    });
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/')) {
+        res.setHeader('Cache-Control', 'no-store');
+      }
+      next();
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

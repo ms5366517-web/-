@@ -32,6 +32,7 @@ import {
   subscribePharmacySettings,
 } from '../lib/pharmacyService';
 import { resolveEffectivePermissions } from '../lib/theme';
+import { withTimeout } from '../lib/formatters';
 
 interface AuthContextValue {
   firebaseUser: User | null;
@@ -165,7 +166,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // 2. Authoritative Firestore sync in background / non-blocking
     const userRef = doc(db, 'users', user.uid);
     try {
-      const snap = await getDoc(userRef);
+      const snap = await withTimeout(getDoc(userRef), 5000);
       if (snap.exists()) {
         const remote = snap.data() as UserProfile;
         writeCachedProfile(remote);
@@ -178,18 +179,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setIsDeactivated(false);
         setProfile(remote);
         setProfileSynced(true);
-        void logActivity(
-          remote,
-          'login',
-          `تسجيل دخول ${remote.role === 'owner' ? 'مالك الصيدلية' : 'موظف الكول سنتر'}: ${remote.displayName}`,
-        ).catch(() => {});
+        try {
+          const loginMarkKey = `saydaliyati_login_logged_${remote.uid}`;
+          if (!sessionStorage.getItem(loginMarkKey)) {
+            sessionStorage.setItem(loginMarkKey, '1');
+            void logActivity(
+              remote,
+              'login',
+              `تسجيل دخول ${remote.role === 'owner' ? 'مالك الصيدلية' : 'موظف الكول سنتر'}: ${remote.displayName}`,
+            ).catch(() => {});
+          }
+        } catch {
+          // ignore storage errors
+        }
         return;
       }
 
       // First-time user creation in Firestore
       const invite =
         !isBootstrapped && emailLower
-          ? await findInviteByEmail(emailLower).catch(() => null)
+          ? await withTimeout(findInviteByEmail(emailLower), 5000).catch(() => null)
           : null;
 
       if (invite && !invite.active && !isBootstrapped) {
@@ -233,6 +242,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setProfile(createdProfile);
       setProfileSynced(true);
 
+      try {
+        sessionStorage.setItem(`saydaliyati_login_logged_${createdProfile.uid}`, '1');
+      } catch {
+        // ignore
+      }
       void logActivity(
         createdProfile,
         'login',
@@ -265,7 +279,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void testConnection();
     const bootGuard = setTimeout(() => {
       setAuthReady(true);
-    }, 1500);
+    }, 700);
 
     void getRedirectResult(auth)
       .then((res) => {

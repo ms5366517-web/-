@@ -133,6 +133,43 @@ export function normalizeText(str: string): string {
     .trim();
 }
 
+export function extractStrengthLabel(
+  nameEn: string,
+  nameAr: string,
+  dosageForm: string,
+): string {
+  const combined = `${nameEn || ''} ${nameAr || ''} ${dosageForm || ''}`;
+  const match = combined.match(
+    /\b\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g|ml|iu|%|gm)\b/i,
+  );
+  if (match) {
+    return match[0].replace(/\s+/g, '').toUpperCase();
+  }
+  const countMatch = combined.match(/\b(\d+\s*(?:tabs?|caps?|ml|sachets?))\b/i);
+  if (countMatch) {
+    return countMatch[0];
+  }
+  return '';
+}
+
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  ms = 5000,
+  timeoutMessage = 'انتهت مهلة الاتصال بالخادم، يرجى المحاولة مرة أخرى.',
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function sanitizeDocId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
   return cleaned || `item_${Date.now()}`;
@@ -391,4 +428,58 @@ export function classifyMedicineRuleBased(input: {
     requiresPrescription: dispensingType !== 'otc',
     requiresFridge,
   };
+}
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('resource_exhausted') ||
+    lower.includes('resource-exhausted') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('quota limit exceeded') ||
+    lower.includes('free daily')
+  );
+}
+
+export function extractUserFriendlyError(
+  error: unknown,
+  fallback = 'تعذر تنفيذ العملية في قاعدة البيانات، يرجى المحاولة مرة أخرى.',
+): string {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  if (!raw) return fallback;
+
+  let extracted = raw;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (parsed.error && typeof parsed.error === 'string') {
+        extracted = parsed.error;
+      }
+    } catch {
+      // ignore parse failure
+    }
+  }
+
+  const lower = extracted.toLowerCase();
+  if (
+    lower.includes('permission-denied') ||
+    lower.includes('permission_denied') ||
+    lower.includes('insufficient permissions')
+  ) {
+    return 'ليست لديك صلاحية لتنفيذ هذا الإجراء. يرجى مراجعة المدير العام.';
+  }
+  if (
+    lower.includes('resource_exhausted') ||
+    lower.includes('resource-exhausted') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('quota limit exceeded') ||
+    lower.includes('free daily')
+  ) {
+    return 'تم بلوغ الحد اليومي المجاني لعمليات الكتابة والحذف في قاعدة البيانات (40,000 عملية يومياً). يتجدد الرصيد تلقائياً عند منتصف الليل بتوقيت المحيط الهادئ (11:00 صباحاً بتوقيت الكويت)، أو يمكنك الترقية فوراً من لوحة Firebase.';
+  }
+  if (lower.includes('deadline-exceeded') || lower.includes('unavailable')) {
+    return 'الشبكة بطيئة مؤقتاً — يرجى المحاولة مرة أخرى.';
+  }
+  return extracted.length > 240 ? fallback : extracted;
 }

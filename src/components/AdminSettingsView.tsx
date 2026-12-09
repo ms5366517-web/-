@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   sendEmailVerification,
@@ -6,14 +6,17 @@ import {
 } from 'firebase/auth';
 import {
   Activity,
+  BarChart3,
   Check,
   CheckCircle2,
   Copy,
   Loader2,
+  Lock,
   Palette,
   Shield,
   SlidersHorizontal,
   Trash2,
+  TrendingUp,
   UserCheck,
   UserPlus,
   UserX,
@@ -24,6 +27,7 @@ import {
   CardDensity,
   DEFAULT_STAFF_PERMISSIONS,
   PharmacySettings,
+  Product,
   StaffInvite,
   StaffPermissions,
   ThemeAccentKey,
@@ -46,25 +50,67 @@ import {
   updateStaffInviteStatus,
   updateUserRoleOrStatus,
 } from '../lib/pharmacyService';
-import { formatArabicDateTime } from '../lib/formatters';
+import { formatArabicDateTime, formatKwd } from '../lib/formatters';
 import { resolveEffectivePermissions, THEME_ACCENTS } from '../lib/theme';
 
 interface AdminSettingsViewProps {
   profile: UserProfile;
   settings: PharmacySettings;
+  products: Product[];
+  costMap: Record<string, number>;
 }
 
 const PERMISSION_LABELS: Array<{ key: keyof StaffPermissions; label: string }> = [
-  { key: 'canUseAi', label: 'الذكاء الاصطناعي وقارئ الباركود' },
-  { key: 'canEditPrices', label: 'تعديل الأسعار والأصناف السريع' },
-  { key: 'canAddProducts', label: 'إضافة وتعديل وحذف الأصناف' },
-  { key: 'canManageExcel', label: 'استيراد الأصناف من Excel / CSV' },
+  { key: 'canAddProducts', label: 'إضافة وتعديل الأصناف' },
+  { key: 'canDeleteProducts', label: 'حذف الأصناف (فردي وجماعي)' },
+  { key: 'canEditPrices', label: 'تعديل الأسعار والمخزون' },
+  { key: 'canManageExcel', label: 'رفع ملفات الإكسل (Excel / CSV)' },
+  { key: 'canReviewPrescriptions', label: 'مراجعة واعتماد الوصفات الطبية' },
+  { key: 'canManageOffers', label: 'إدارة العروض والخصومات' },
+  { key: 'canViewOrders', label: 'الاطلاع على الطلبات' },
+  { key: 'canUseAi', label: 'الماسح والذكاء الاصطناعي' },
   { key: 'canViewActivityLogs', label: 'عرض سجل النشاطات' },
 ];
+
+function PermissionToggleSwitch({
+  checked,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  label: string;
+  onChange: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={onChange}
+      className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+        checked
+          ? 'bg-emerald-50/70 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-slate-900 dark:text-slate-100'
+          : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+      }`}
+    >
+      <span className="truncate text-right">{label}</span>
+      <span
+        dir="ltr"
+        className={`w-9 h-5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+          checked ? 'bg-emerald-600 justify-end' : 'bg-slate-300 dark:bg-slate-600 justify-start'
+        }`}
+      >
+        <span className="w-4 h-4 rounded-full bg-white shadow-xs" />
+      </span>
+    </button>
+  );
+}
 
 export function AdminSettingsView({
   profile,
   settings,
+  products,
+  costMap,
 }: AdminSettingsViewProps) {
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [invites, setInvites] = useState<StaffInvite[]>([]);
@@ -102,6 +148,59 @@ export function AdminSettingsView({
 
   const effectivePerms = resolveEffectivePermissions(profile);
   const isOwner = profile.role === 'owner';
+
+  // Super Admin Financial Summary (strictly computed only when isOwner)
+  const financeStats = useMemo(() => {
+    if (!isOwner) return null;
+    let totalCostInventory = 0;
+    let totalRetailInventory = 0;
+    let totalCostedRetailValue = 0;
+    let costedItemsCount = 0;
+    const itemProfits: Array<{
+      id: string;
+      nameAr: string;
+      cost: number;
+      sell: number;
+      qty: number;
+      profitTotal: number;
+    }> = [];
+
+    for (const p of products) {
+      const qty = Math.max(0, p.stockQty || 0);
+      totalRetailInventory += (p.priceKwd || 0) * qty;
+      const unitCost = costMap[p.id];
+      if (typeof unitCost === 'number' && unitCost >= 0) {
+        costedItemsCount++;
+        totalCostInventory += unitCost * qty;
+        totalCostedRetailValue += (p.priceKwd || 0) * qty;
+        itemProfits.push({
+          id: p.id,
+          nameAr: p.nameAr,
+          cost: unitCost,
+          sell: p.priceKwd,
+          qty,
+          profitTotal: ((p.priceKwd || 0) - unitCost) * qty,
+        });
+      }
+    }
+
+    const expectedGrossProfit = totalCostedRetailValue - totalCostInventory;
+    const marginPercent =
+      totalCostedRetailValue > 0
+        ? (expectedGrossProfit / totalCostedRetailValue) * 100
+        : 0;
+
+    return {
+      totalCostInventory,
+      totalRetailInventory,
+      expectedGrossProfit,
+      marginPercent,
+      costedItemsCount,
+      topProfitProducts: itemProfits
+        .sort((a, b) => b.profitTotal - a.profitTotal)
+        .slice(0, 6),
+    };
+  }, [isOwner, products, costMap]);
 
   useEffect(() => {
     const unsubs: Array<() => void> = [];
@@ -259,7 +358,7 @@ export function AdminSettingsView({
     await logActivity(
       profile,
       'staff_update',
-      `تغيير صلاحية ${u.displayName} إلى ${nextRole === 'owner' ? 'مالك مشرف' : 'موظف كول سنتر'}`,
+      `تغيير صلاحية ${u.displayName} إلى ${nextRole === 'owner' ? 'المدير العام' : 'موظف كول سنتر'}`,
     ).catch(() => {});
   }
 
@@ -297,15 +396,106 @@ export function AdminSettingsView({
       <div>
         <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
           {isOwner
-            ? 'إدارة الموظفين والصلاحيات ومظهر البرنامج'
+            ? 'لوحة المدير العام — الصلاحيات والتقارير المالية ومظهر البرنامج'
             : 'سجل النشاطات'}
         </h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
           {isOwner
-            ? 'تحكم كامل في صلاحيات الفريق وهوية الصيدلية مع بقاء كافة الإشعارات والعمليات داخل النظام فقط'
+            ? 'تحكم كامل في صلاحيات الموظفين، تقارير التكلفة والأرباح السرية، وتخصيص هوية الصيدلية'
             : 'متابعة سجل العمليات والنشاطات داخل النظام'}
         </p>
       </div>
+
+      {isOwner && financeStats && (
+        <section className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/70 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <span>التقارير المالية وأرباح الصيدلية</span>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-200">
+                    <Lock className="w-3 h-3" />
+                    للمدير العام فقط
+                  </span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  سعر الشركة والتكلفة وهوامش الربح مخفية تماماً عن الموظفين والعملاء ({financeStats.costedItemsCount} صنف مسجل له تكلفة)
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="p-3.5 rounded-xl bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60">
+              <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                إجمالي قيمة المخزون بالتكلفة
+              </p>
+              <p className="text-lg font-extrabold font-mono-num text-slate-900 dark:text-slate-100 mt-1">
+                {formatKwd(financeStats.totalCostInventory)}
+              </p>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                إجمالي قيمة المخزون بسعر البيع
+              </p>
+              <p className="text-lg font-extrabold font-mono-num text-slate-900 dark:text-slate-100 mt-1">
+                {formatKwd(financeStats.totalRetailInventory)}
+              </p>
+            </div>
+            <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60">
+              <p className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                الأرباح المتوقعة (للأصناف المسعرة)
+              </p>
+              <p className="text-lg font-extrabold font-mono-num text-emerald-700 dark:text-emerald-300 mt-1">
+                {formatKwd(financeStats.expectedGrossProfit)}
+              </p>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 flex items-center gap-1">
+                <TrendingUp className="w-3.5 h-3.5 text-emerald-600" />
+                متوسط هامش الربح
+              </p>
+              <p className="text-lg font-extrabold font-mono-num text-slate-900 dark:text-slate-100 mt-1">
+                {financeStats.marginPercent.toFixed(1)}%
+              </p>
+            </div>
+          </div>
+
+          {financeStats.topProfitProducts.length > 0 && (
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="p-2.5">أعلى الأصناف ربحية في المخزون</th>
+                    <th className="p-2.5">سعر التكلفة</th>
+                    <th className="p-2.5">سعر البيع</th>
+                    <th className="p-2.5">الكمية</th>
+                    <th className="p-2.5">إجمالي الربح المتوقع</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {financeStats.topProfitProducts.map((item) => (
+                    <tr key={item.id}>
+                      <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
+                        {item.nameAr}
+                      </td>
+                      <td className="p-2.5 font-mono-num text-amber-700 dark:text-amber-300">
+                        {formatKwd(item.cost)}
+                      </td>
+                      <td className="p-2.5 font-mono-num">{formatKwd(item.sell)}</td>
+                      <td className="p-2.5 font-mono-num">{item.qty}</td>
+                      <td className="p-2.5 font-mono-num font-bold text-emerald-700 dark:text-emerald-300">
+                        {formatKwd(item.profitTotal)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {isOwner && (
         <>
@@ -486,8 +676,8 @@ export function AdminSettingsView({
                       onChange={(e) => setRole(e.target.value as UserRole)}
                       className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
                     >
-                      <option value="staff">موظف كول سنتر</option>
-                      <option value="owner">مشرف / صيدلي</option>
+                      <option value="staff">موظف صيدلية / كول سنتر</option>
+                      <option value="owner">المدير العام (كامل الصلاحيات)</option>
                     </select>
                   </div>
                 </div>
@@ -524,27 +714,21 @@ export function AdminSettingsView({
                 {role === 'staff' && (
                   <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2">
                     <span className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                      الأقسام والصلاحيات المسموحة للموظف:
+                      مفاتيح صلاحيات الموظف المخصصة:
                     </span>
-                    <div className="space-y-1.5">
+                    <div className="grid grid-cols-1 gap-1.5">
                       {PERMISSION_LABELS.map((item) => (
-                        <label
+                        <PermissionToggleSwitch
                           key={item.key}
-                          className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={newPerms[item.key]}
-                            onChange={(e) =>
-                              setNewPerms((prev) => ({
-                                ...prev,
-                                [item.key]: e.target.checked,
-                              }))
-                            }
-                            className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                          />
-                          {item.label}
-                        </label>
+                          label={item.label}
+                          checked={newPerms[item.key]}
+                          onChange={() =>
+                            setNewPerms((prev) => ({
+                              ...prev,
+                              [item.key]: !prev[item.key],
+                            }))
+                          }
+                        />
                       ))}
                     </div>
                   </div>
@@ -575,7 +759,7 @@ export function AdminSettingsView({
               <div className="flex items-center gap-2">
                 <Users className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                 <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                  حسابات الفريق والصلاحيات الفورية ({users.length})
+                  إدارة صلاحيات الموظفين ({users.length})
                 </h2>
               </div>
 
@@ -586,10 +770,10 @@ export function AdminSettingsView({
                     u.email === BOOTSTRAPPED_OWNER_EMAIL;
                   const userPerms = resolveEffectivePermissions(u);
                   const roleLabel =
-                    u.role === 'owner' ? 'مالك الصيدلية' : 'موظف كول سنتر';
+                    u.role === 'owner' ? 'المدير العام' : 'موظف صيدلية / كول سنتر';
 
                   return (
-                    <div key={u.uid} className="py-3.5 space-y-2.5">
+                    <div key={u.uid} className="py-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
@@ -662,27 +846,17 @@ export function AdminSettingsView({
                       </div>
 
                       {!isSelfOrRoot && u.role === 'staff' && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {PERMISSION_LABELS.map((perm) => {
-                            const activePerm = userPerms[perm.key];
-                            return (
-                              <button
-                                key={perm.key}
-                                type="button"
-                                onClick={() =>
-                                  void toggleUserPermission(u, perm.key)
-                                }
-                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer ${
-                                  activePerm
-                                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
-                                    : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
-                                }`}
-                              >
-                                <span>{activePerm ? '✓' : '+'}</span>
-                                {perm.label}
-                              </button>
-                            );
-                          })}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                          {PERMISSION_LABELS.map((perm) => (
+                            <PermissionToggleSwitch
+                              key={perm.key}
+                              label={perm.label}
+                              checked={userPerms[perm.key]}
+                              onChange={() =>
+                                void toggleUserPermission(u, perm.key)
+                              }
+                            />
+                          ))}
                         </div>
                       )}
                     </div>
@@ -784,7 +958,7 @@ export function AdminSettingsView({
                         {log.userName}
                       </td>
                       <td className="p-2.5 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        {log.userRole === 'owner' ? 'مالك' : 'كول سنتر'}
+                        {log.userRole === 'owner' ? 'المدير العام' : 'كول سنتر'}
                       </td>
                       <td className="p-2.5 text-slate-700 dark:text-slate-200">
                         {log.summary}

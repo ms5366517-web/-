@@ -34,7 +34,11 @@ export interface StaffPermissions {
   canUseAi: boolean;
   canEditPrices: boolean;
   canAddProducts: boolean;
+  canDeleteProducts: boolean;
   canManageExcel: boolean;
+  canReviewPrescriptions: boolean;
+  canManageOffers: boolean;
+  canViewOrders: boolean;
   canViewActivityLogs: boolean;
 }
 
@@ -42,7 +46,11 @@ export const DEFAULT_STAFF_PERMISSIONS: StaffPermissions = {
   canUseAi: true,
   canEditPrices: false,
   canAddProducts: false,
+  canDeleteProducts: false,
   canManageExcel: false,
+  canReviewPrescriptions: false,
+  canManageOffers: false,
+  canViewOrders: true,
   canViewActivityLogs: false,
 };
 
@@ -50,7 +58,11 @@ export const OWNER_PERMISSIONS: StaffPermissions = {
   canUseAi: true,
   canEditPrices: true,
   canAddProducts: true,
+  canDeleteProducts: true,
   canManageExcel: true,
+  canReviewPrescriptions: true,
+  canManageOffers: true,
+  canViewOrders: true,
   canViewActivityLogs: true,
 };
 
@@ -240,11 +252,19 @@ export interface PrescriptionAnalysisResult {
   items: PrescriptionItemResult[];
 }
 
+export interface ProductCostEntry {
+  productId: string;
+  costPriceKwd: number;
+  updatedBy?: string;
+  updatedAt?: Timestamp;
+}
+
 export interface ExcelColumnMapping {
   nameAr: string;
   nameEn: string;
   activeIngredient: string;
   barcode: string;
+  costPriceKwd: string;
   priceKwd: string;
   stockQty: string;
   expiryDate: string;

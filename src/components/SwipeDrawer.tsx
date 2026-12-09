@@ -69,7 +69,13 @@ export function SwipeDrawer({
     isOwner ||
     effectivePermissions.canEditPrices ||
     effectivePermissions.canAddProducts ||
+    effectivePermissions.canDeleteProducts ||
+    effectivePermissions.canManageOffers ||
     effectivePermissions.canManageExcel;
+  const canViewOrders =
+    isOwner ||
+    effectivePermissions.canViewOrders ||
+    effectivePermissions.canReviewPrescriptions;
   const canExcel = isOwner || effectivePermissions.canManageExcel;
   const canAdmin = isOwner || effectivePermissions.canViewActivityLogs;
 
@@ -96,7 +102,7 @@ export function SwipeDrawer({
       key: 'orders',
       label: 'الطلبات ومراجعة الوصفات',
       icon: ClipboardList,
-      visible: true,
+      visible: canViewOrders,
       badge: pendingOrdersCount,
     },
     {

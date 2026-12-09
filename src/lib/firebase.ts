@@ -19,6 +19,14 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const BOOTSTRAPPED_OWNER_EMAIL = 'ms5366517@gmail.com';
+export const FIRESTORE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+
+export function getFirestoreRestConfig(): { projectId: string; databaseId: string } {
+  return {
+    projectId: firebaseConfig.projectId,
+    databaseId: firebaseConfig.firestoreDatabaseId,
+  };
+}
 
 const isNewApp = getApps().length === 0;
 const app: FirebaseApp = isNewApp ? initializeApp(firebaseConfig) : getApps()[0];
@@ -43,7 +51,10 @@ function createDb(): Firestore {
   try {
     return initializeFirestore(
       app,
-      { experimentalAutoDetectLongPolling: true },
+      {
+        experimentalForceLongPolling: true,
+        ignoreUndefinedProperties: true,
+      },
       firebaseConfig.firestoreDatabaseId,
     );
   } catch {
@@ -132,7 +143,10 @@ export async function testConnection(): Promise<void> {
   if (connectionTested) return;
   connectionTested = true;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await Promise.race([
+      getDocFromServer(doc(db, 'test', 'connection')),
+      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+    ]);
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('تعذر الاتصال بخادم قاعدة البيانات السحابية. يرجى التحقق من الاتصال.');

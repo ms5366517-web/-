@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   AlertTriangle,
@@ -30,9 +30,16 @@ import {
   getActiveDiscountInfo,
   getDispensingLabelAr,
   getStockBadge,
+  normalizeText,
   resolveDispensingType,
 } from '../lib/formatters';
-import { adjustProductStock, matchProductToQuery } from '../lib/pharmacyService';
+import {
+  adjustProductStock,
+  isOutdatedOrMockupImage,
+  loadProductMediaMap,
+  matchProductToQuery,
+} from '../lib/pharmacyService';
+import { ProductImageBox } from './ProductImageBox';
 
 export type AiScannerMode = 'barcode' | 'box' | 'prescription';
 
@@ -42,6 +49,7 @@ interface AiScannerModalProps {
   initialImage: { dataUrl: string; mimeType: string } | null;
   allProducts: Product[];
   barcodeMap: Map<string, Product>;
+  mediaMap: Record<string, string>;
   nowMs: number;
   canEditStock?: boolean;
   operatorUid?: string;
@@ -60,6 +68,7 @@ export function AiScannerModal({
   initialImage,
   allProducts,
   barcodeMap,
+  mediaMap,
   nowMs,
   canEditStock = false,
   operatorUid = '',
@@ -88,12 +97,18 @@ export function AiScannerModal({
   const [barcodeScannerActive, setBarcodeScannerActive] = useState(false);
   const [barcodeScannerStarting, setBarcodeScannerStarting] = useState(false);
   const [stockAdjustBusy, setStockAdjustBusy] = useState(false);
+  const [localMediaMap, setLocalMediaMap] = useState<Record<string, string>>({});
+  const [rxFetchedImageMap, setRxFetchedImageMap] = useState<Record<number, string>>({});
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const barcodeInputRef = useRef<HTMLInputElement>(null);
   const html5ScannerRef = useRef<Html5Qrcode | null>(null);
+  const localMediaMapRef = useRef(localMediaMap);
+  localMediaMapRef.current = localMediaMap;
+  const mediaMapRef = useRef(mediaMap);
+  mediaMapRef.current = mediaMap;
 
   const stopBarcodeScanner = useCallback(async () => {
     const instance = html5ScannerRef.current;
@@ -131,6 +146,7 @@ export function AiScannerModal({
     setBarcodeInput('');
     setScannedBarcode('');
     setErrorMsg('');
+    setRxFetchedImageMap({});
     if (initialImage) {
       setPreviewImage(initialImage);
       setBoxResult(null);
@@ -322,6 +338,7 @@ export function AiScannerModal({
     setErrorMsg('');
     setBoxResult(null);
     setRxResult(null);
+    setRxFetchedImageMap({});
 
     try {
       const endpoint =
@@ -367,36 +384,167 @@ export function AiScannerModal({
 
   // Lookup scanned barcode in O(1) map, then fuzzy fallback
   const cleanScanned = scannedBarcode.replace(/\s+/g, '').trim();
-  const directBarcodeMatch = cleanScanned
-    ? barcodeMap.get(cleanScanned) || null
-    : null;
-  const fuzzyBarcodeMatches =
-    cleanScanned && !directBarcodeMatch
-      ? matchProductToQuery({ barcode: cleanScanned }, allProducts)
-      : [];
-  const barcodeMatchedProduct =
-    directBarcodeMatch || fuzzyBarcodeMatches[0] || null;
+  const barcodeMatchedProduct = useMemo(() => {
+    const directBarcodeMatch = cleanScanned
+      ? barcodeMap.get(cleanScanned) || null
+      : null;
+    if (directBarcodeMatch) return directBarcodeMatch;
+    if (!cleanScanned) return null;
+    const fuzzy = matchProductToQuery({ barcode: cleanScanned }, allProducts);
+    return fuzzy[0] || null;
+  }, [cleanScanned, barcodeMap, allProducts]);
 
-  const boxMatches = boxResult
-    ? (() => {
-        const cleanBoxCode = (boxResult.barcode || '').replace(/\s+/g, '').trim();
-        const exact = cleanBoxCode ? barcodeMap.get(cleanBoxCode) : undefined;
-        if (exact) return [exact];
-        return matchProductToQuery(
-          {
-            barcode: boxResult.barcode,
-            nameEn: boxResult.detectedNameEn,
-            nameAr: boxResult.detectedNameAr,
-            activeIngredient: boxResult.activeIngredient,
-          },
-          allProducts,
-        );
-      })()
-    : [];
+  const boxMatches = useMemo(() => {
+    if (!boxResult) return [];
+    const cleanBoxCode = (boxResult.barcode || '').replace(/\s+/g, '').trim();
+    const exact = cleanBoxCode ? barcodeMap.get(cleanBoxCode) : undefined;
+    if (exact) return [exact];
+    return matchProductToQuery(
+      {
+        barcode: boxResult.barcode,
+        nameEn: boxResult.detectedNameEn,
+        nameAr: boxResult.detectedNameAr,
+        activeIngredient: boxResult.activeIngredient,
+      },
+      allProducts,
+    );
+  }, [boxResult, barcodeMap, allProducts]);
 
   const showHandwrittenWarning =
     rxResult &&
     (rxResult.isHandwritten || (rxResult.overallClarityPercent ?? 100) < 100);
+
+  // Lazy-load media for matched items and fetch real commercial box photos for Rx items
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+
+    const matchedProductsToLoad = new Map<string, Product>();
+    if (barcodeMatchedProduct) {
+      matchedProductsToLoad.set(barcodeMatchedProduct.id, barcodeMatchedProduct);
+    }
+    for (const prod of boxMatches) {
+      matchedProductsToLoad.set(prod.id, prod);
+    }
+
+    const rxMatchedPerIdx: Product[][] = [];
+    if (rxResult?.items?.length) {
+      for (const item of rxResult.items) {
+        const matches = matchProductToQuery(
+          {
+            nameEn: item.medicationNameEn,
+            nameAr: item.medicationNameAr,
+            activeIngredient: item.activeIngredient,
+          },
+          allProducts,
+        );
+        rxMatchedPerIdx.push(matches);
+        for (const m of matches.slice(0, 2)) {
+          matchedProductsToLoad.set(m.id, m);
+        }
+      }
+    }
+
+    const neededMedia = Array.from(matchedProductsToLoad.values())
+      .filter(
+        (p) =>
+          p.imageUrl.startsWith('media:') &&
+          !isOutdatedOrMockupImage(p.imageUrl) &&
+          !mediaMapRef.current[p.id] &&
+          !localMediaMapRef.current[p.id],
+      )
+      .map((p) => ({ id: p.id, ref: p.imageUrl }));
+
+    void (async () => {
+      let freshlyLoadedMedia: Record<string, string> = {};
+      if (neededMedia.length > 0) {
+        freshlyLoadedMedia = await loadProductMediaMap(neededMedia);
+        if (!cancelled && Object.keys(freshlyLoadedMedia).length > 0) {
+          setLocalMediaMap((prev) => ({ ...prev, ...freshlyLoadedMedia }));
+        }
+      }
+
+      if (!rxResult?.items?.length || cancelled) return;
+
+      const nameMemo = new Map<string, Promise<string>>();
+      const indicesToFetch: number[] = [];
+
+      rxResult.items.forEach((item, idx) => {
+        const matches = rxMatchedPerIdx[idx] || [];
+        const hasInventoryPhoto = matches.slice(0, 2).some((prod) => {
+          if (isOutdatedOrMockupImage(prod.imageUrl)) return false;
+          if (prod.imageUrl.startsWith('media:')) {
+            return Boolean(
+              freshlyLoadedMedia[prod.id] ||
+                localMediaMapRef.current[prod.id] ||
+                mediaMapRef.current[prod.id],
+            );
+          }
+          return true;
+        });
+        if (!hasInventoryPhoto) {
+          indicesToFetch.push(idx);
+        }
+      });
+
+      const CONCURRENCY = 3;
+      for (let i = 0; i < indicesToFetch.length; i += CONCURRENCY) {
+        if (cancelled) break;
+        const batchIndices = indicesToFetch.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batchIndices.map(async (idx) => {
+            const item = rxResult.items[idx];
+            if (!item || cancelled) return;
+            const lookupKey = normalizeText(
+              item.medicationNameEn || item.medicationNameAr || item.activeIngredient,
+            );
+            if (!lookupKey) return;
+
+            let promise = nameMemo.get(lookupKey);
+            if (!promise) {
+              promise = fetch('/api/medicine-image/lookup', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  nameEn: item.medicationNameEn,
+                  nameAr: item.medicationNameAr,
+                  activeIngredient: item.activeIngredient,
+                  dosageForm: item.dosageForm,
+                }),
+              })
+                .then(async (res) => {
+                  if (!res.ok) return '';
+                  const data = (await res.json()) as {
+                    found?: boolean;
+                    dataUrl?: string;
+                  };
+                  return data.found && data.dataUrl ? data.dataUrl : '';
+                })
+                .catch(() => '');
+              nameMemo.set(lookupKey, promise);
+            }
+
+            const dataUrl = await promise;
+            if (dataUrl && !cancelled) {
+              setRxFetchedImageMap((prev) =>
+                prev[idx] === dataUrl ? prev : { ...prev, [idx]: dataUrl },
+              );
+            }
+          }),
+        );
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    barcodeMatchedProduct,
+    boxMatches,
+    rxResult,
+    allProducts,
+  ]);
 
   function addAllAvailableRxItems() {
     if (!rxResult) return;
@@ -641,16 +789,26 @@ export function AiScannerModal({
                       return (
                         <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20 space-y-4">
                           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                            <div className="space-y-1">
-                              <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-                                {prod.nameAr}
-                              </h3>
-                              <p
-                                dir="ltr"
-                                className="text-xs text-slate-500 dark:text-slate-400 text-right"
-                              >
-                                {prod.nameEn}
-                              </p>
+                            <div className="flex items-start gap-3">
+                              <ProductImageBox
+                                imageUrl={prod.imageUrl}
+                                resolvedMediaUrl={localMediaMap[prod.id] || mediaMap[prod.id]}
+                                nameAr={prod.nameAr}
+                                nameEn={prod.nameEn}
+                                category={prod.category}
+                                dosageForm={prod.dosageForm}
+                                className="w-16 h-16"
+                              />
+                              <div className="space-y-1">
+                                <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100">
+                                  {prod.nameAr}
+                                </h3>
+                                <p
+                                  dir="ltr"
+                                  className="text-xs text-slate-500 dark:text-slate-400 text-right"
+                                >
+                                  {prod.nameEn}
+                                </p>
                               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-700 dark:text-slate-300 pt-1">
                                 <span>المادة الفعالة: {prod.activeIngredient}</span>
                                 <span>·</span>
@@ -663,6 +821,7 @@ export function AiScannerModal({
                                     </span>
                                   </>
                                 )}
+                              </div>
                               </div>
                             </div>
 
@@ -935,10 +1094,20 @@ export function AiScannerModal({
                             key={prod.id}
                             className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                           >
-                            <div className="space-y-1">
-                              <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                                {prod.nameAr}
-                              </p>
+                            <div className="flex items-start gap-3">
+                              <ProductImageBox
+                                imageUrl={prod.imageUrl}
+                                resolvedMediaUrl={localMediaMap[prod.id] || mediaMap[prod.id]}
+                                nameAr={prod.nameAr}
+                                nameEn={prod.nameEn}
+                                category={prod.category}
+                                dosageForm={prod.dosageForm}
+                                className="w-14 h-14"
+                              />
+                              <div className="space-y-1">
+                                <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                                  {prod.nameAr}
+                                </p>
                               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                                 <span>
                                   {prod.activeIngredient} · {stock.label} ({prod.stockQty})
@@ -952,6 +1121,7 @@ export function AiScannerModal({
                                     ثلاجة
                                   </span>
                                 )}
+                              </div>
                               </div>
                             </div>
                             <div className="flex items-center gap-2">
@@ -1044,14 +1214,41 @@ export function AiScannerModal({
                         allProducts,
                       );
                       const itemDisp = item.dispensingType || 'prescription';
+                      const matchWithPhoto = matches.slice(0, 2).find(
+                        (m) =>
+                          !isOutdatedOrMockupImage(m.imageUrl) &&
+                          (!m.imageUrl.startsWith('media:') ||
+                            Boolean(localMediaMap[m.id] || mediaMap[m.id])),
+                      );
+                      const primaryMatch = matchWithPhoto || matches[0];
+                      const primaryResolvedUrl =
+                        (matchWithPhoto
+                          ? localMediaMap[matchWithPhoto.id] ||
+                            mediaMap[matchWithPhoto.id] ||
+                            matchWithPhoto.imageUrl
+                          : '') ||
+                        rxFetchedImageMap[idx] ||
+                        (primaryMatch
+                          ? localMediaMap[primaryMatch.id] || mediaMap[primaryMatch.id]
+                          : '');
                       return (
                         <div
                           key={`${item.rawText}-${idx}`}
                           className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3"
                         >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="flex items-start gap-3">
+                              <ProductImageBox
+                                imageUrl={rxFetchedImageMap[idx] || primaryMatch?.imageUrl || ''}
+                                resolvedMediaUrl={primaryResolvedUrl}
+                                nameAr={item.medicationNameAr || item.medicationNameEn}
+                                nameEn={item.medicationNameEn || item.medicationNameAr}
+                                category={primaryMatch?.category || 'medicines'}
+                                dosageForm={item.dosageForm || primaryMatch?.dosageForm || ''}
+                                className="w-16 h-16"
+                              />
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
                                 <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
                                   {idx + 1}.{' '}
                                   {item.medicationNameAr || item.medicationNameEn}{' '}
@@ -1088,6 +1285,7 @@ export function AiScannerModal({
                                   الجرعة: {item.frequency}
                                 </p>
                               )}
+                              </div>
                             </div>
                             <span className="text-xs font-mono-num font-bold text-slate-600 dark:text-slate-300">
                               ثقة القراءة: {item.confidencePercent}%
@@ -1116,13 +1314,29 @@ export function AiScannerModal({
                                     key={prod.id}
                                     className="flex flex-wrap items-center justify-between gap-2 text-xs"
                                   >
-                                    <div>
-                                      <span className="font-bold text-slate-800 dark:text-slate-200">
-                                        {prod.nameAr}
-                                      </span>{' '}
-                                      <span className="text-slate-500">
-                                        ({stock.label}: {prod.stockQty})
-                                      </span>
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <ProductImageBox
+                                        imageUrl={prod.imageUrl}
+                                        resolvedMediaUrl={
+                                          localMediaMap[prod.id] ||
+                                          mediaMap[prod.id] ||
+                                          rxFetchedImageMap[idx] ||
+                                          ''
+                                        }
+                                        nameAr={prod.nameAr}
+                                        nameEn={prod.nameEn}
+                                        category={prod.category}
+                                        dosageForm={prod.dosageForm}
+                                        className="w-11 h-11"
+                                      />
+                                      <div className="min-w-0">
+                                        <span className="font-bold text-slate-800 dark:text-slate-200">
+                                          {prod.nameAr}
+                                        </span>{' '}
+                                        <span className="text-slate-500">
+                                          ({stock.label}: {prod.stockQty})
+                                        </span>
+                                      </div>
                                     </div>
                                     <div className="flex items-center gap-2">
                                       <span className="font-mono-num font-bold text-emerald-700 dark:text-emerald-300">

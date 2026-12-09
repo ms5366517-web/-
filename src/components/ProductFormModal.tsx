@@ -17,6 +17,8 @@ interface ProductFormModalProps {
   open: boolean;
   editingProduct: Product | null;
   resolvedMediaUrl?: string;
+  isOwner?: boolean;
+  initialCostPriceKwd?: number | null;
   onClose: () => void;
   onSubmit: (payload: {
     id?: string;
@@ -28,6 +30,7 @@ interface ProductFormModalProps {
     category: ProductCategory;
     dispensingType: DispensingType;
     priceKwd: number;
+    costPriceKwd?: number | null;
     stockQty: number;
     requiresPrescription: boolean;
     requiresFridge: boolean;
@@ -46,6 +49,8 @@ export function ProductFormModal({
   open,
   editingProduct,
   resolvedMediaUrl,
+  isOwner = false,
+  initialCostPriceKwd = null,
   onClose,
   onSubmit,
 }: ProductFormModalProps) {
@@ -74,6 +79,9 @@ export function ProductFormModal({
 
   const [priceKwd, setPriceKwd] = useState(
     editingProduct ? String(editingProduct.priceKwd) : '',
+  );
+  const [costPriceKwd, setCostPriceKwd] = useState(
+    typeof initialCostPriceKwd === 'number' ? String(initialCostPriceKwd) : '',
   );
   const [stockQty, setStockQty] = useState(
     editingProduct ? String(editingProduct.stockQty) : '10',
@@ -142,6 +150,10 @@ export function ProductFormModal({
         classifications?: AiDrugClassification[];
         error?: string;
       };
+      if (!res.ok) {
+        setErrorMsg(data.error || 'تعذر الاتصال بخدمة التصنيف الذكي حالياً.');
+        return;
+      }
       const cls = data.classifications?.[0];
       if (cls) {
         if (
@@ -208,9 +220,17 @@ export function ProductFormModal({
         mimeType?: string;
       };
       if (data.found && data.dataUrl) {
+        let finalDataUrl = data.dataUrl;
+        let finalMime = data.mimeType || 'image/jpeg';
+        if (finalDataUrl.length > 140_000) {
+          const blob = await (await fetch(finalDataUrl)).blob();
+          const compressed = await compressImageFile(blob, 360, 0.76);
+          finalDataUrl = compressed.dataUrl;
+          finalMime = compressed.mimeType;
+        }
         setCustomImageData({
-          dataUrl: data.dataUrl,
-          mimeType: data.mimeType || 'image/jpeg',
+          dataUrl: finalDataUrl,
+          mimeType: finalMime,
         });
         setRemoveImage(false);
       } else {
@@ -232,6 +252,11 @@ export function ProductFormModal({
     }
     setSaving(true);
     try {
+      const parsedCost =
+        isOwner && costPriceKwd.trim() !== ''
+          ? Math.max(0, Number(costPriceKwd) || 0)
+          : null;
+
       await onSubmit({
         id: editingProduct?.id,
         barcode: barcode.trim(),
@@ -242,6 +267,7 @@ export function ProductFormModal({
         category,
         dispensingType,
         priceKwd: Number(priceKwd) || 0,
+        costPriceKwd: parsedCost,
         stockQty: Math.max(0, Math.round(Number(stockQty) || 0)),
         requiresPrescription: dispensingType !== 'otc',
         requiresFridge,
@@ -296,6 +322,7 @@ export function ProductFormModal({
               nameAr={nameAr || 'صنف'}
               nameEn={nameEn || 'Item'}
               category={category}
+              dosageForm={dosageForm}
               className="w-28 h-24"
             />
             <div className="flex-1 space-y-2 text-center sm:text-right">
@@ -508,9 +535,27 @@ export function ProductFormModal({
               />
             </div>
 
+            {isOwner && (
+              <div>
+                <label className="block text-xs font-semibold text-amber-700 dark:text-amber-300 mb-1">
+                  سعر الشركة / التكلفة (د.ك — للمدير العام فقط)
+                </label>
+                <input
+                  type="number"
+                  step="0.001"
+                  min="0"
+                  dir="ltr"
+                  value={costPriceKwd}
+                  onChange={(e) => setCostPriceKwd(e.target.value)}
+                  placeholder="0.950"
+                  className="w-full px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20 text-sm font-mono-num text-left"
+                />
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                السعر الأصلي (د.ك)
+                سعر البيع للجمهور (د.ك)
               </label>
               <input
                 type="number"

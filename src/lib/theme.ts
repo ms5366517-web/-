@@ -75,8 +75,8 @@ export function getThemeTokens(accent?: ThemeAccentKey): ThemeAccentTokens {
 }
 
 export function resolveEffectivePermissions(profile: UserProfile | null): StaffPermissions {
-  if (!profile) return DEFAULT_STAFF_PERMISSIONS;
-  if (profile.role === 'owner') return OWNER_PERMISSIONS;
+  if (!profile) return { ...DEFAULT_STAFF_PERMISSIONS };
+  if (profile.role === 'owner') return { ...OWNER_PERMISSIONS };
   return {
     ...DEFAULT_STAFF_PERMISSIONS,
     ...(profile.permissions || {}),

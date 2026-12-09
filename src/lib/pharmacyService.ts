@@ -11,6 +11,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
@@ -19,6 +20,7 @@ import {
 import {
   auth,
   db,
+  getFirestoreRestConfig,
   handleFirestoreError,
   OperationType,
 } from './firebase';
@@ -42,48 +44,628 @@ import {
   UserRole,
 } from '../types/pharmacy';
 import {
+  compressImageFile,
   getActiveDiscountInfo,
   normalizeText,
   resolveDispensingType,
   sanitizeDocId,
+  withTimeout,
 } from './formatters';
 import { INITIAL_PHARMACY_CATALOG } from '../data/seedCatalog';
+
+export const CATALOG_CHUNK_CAPACITY = 200;
+export const COST_CHUNK_CAPACITY = 1500;
+
+interface CompactChunkProduct {
+  id: string;
+  barcode: string;
+  nameAr: string;
+  nameEn: string;
+  activeIngredient: string;
+  dosageForm: string;
+  category: ProductCategory;
+  dispensingType: DispensingType;
+  priceKwd: number;
+  stockQty: number;
+  requiresPrescription: boolean;
+  requiresFridge: boolean;
+  isFavorite: boolean;
+  imageUrl: string;
+  expiryDate: string | null;
+  discountPriceKwd: number | null;
+  discountStartIso: string | null;
+  discountEndIso: string | null;
+  updatedBy: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
 
 const mediaMemoryCache = new Map<string, string>();
 const mediaVersionCache = new Map<string, string>();
 
-export function isOutdatedOrMockupImage(imageUrl: string): boolean {
-  const trimmed = (imageUrl || '').trim();
-  if (!trimmed) return true;
-  if (trimmed.startsWith('/src/assets/images/')) return true;
-  if (trimmed.startsWith('media:')) {
-    return !trimmed.includes('?v=2_') && !trimmed.includes('?v=upload_');
+// Module-level bundled cloud & legacy registries for O(1) lookup and 99% quota savings
+const catalogChunkDocs = new Map<
+  string,
+  { chunkId: string; items: Record<string, CompactChunkProduct> }
+>();
+const productToChunkId = new Map<string, string>();
+const legacyProductDocs = new Map<string, Product>();
+const legacyProductIdSet = new Set<string>();
+const cachedMergedProducts = new Map<string, Product>();
+
+const costChunkDocs = new Map<
+  string,
+  { chunkId: string; costs: Record<string, number> }
+>();
+const costToChunkId = new Map<string, string>();
+const legacyCostDocs = new Map<string, number>();
+const legacyCostIdSet = new Set<string>();
+
+let catalogRegistryHydrated = false;
+let costRegistryHydrated = false;
+let chunkIdSeq = 0;
+
+function nextChunkDocId(prefix: 'chunk' | 'cost'): string {
+  chunkIdSeq = (chunkIdSeq + 1) % 10000;
+  return sanitizeDocId(`${prefix}_${Date.now()}_${chunkIdSeq}`);
+}
+
+function compactToProduct(raw: CompactChunkProduct): Product {
+  const dispensing = resolveDispensingType({
+    dispensingType: raw.dispensingType,
+    requiresPrescription: raw.requiresPrescription,
+  });
+  const now = Date.now();
+  return {
+    id: raw.id,
+    barcode: raw.barcode || raw.id,
+    nameAr: raw.nameAr || raw.nameEn || 'صنف صيدلاني',
+    nameEn: raw.nameEn || raw.nameAr || 'Pharmacy Item',
+    activeIngredient: raw.activeIngredient || 'غير محدد',
+    dosageForm: raw.dosageForm || 'أقراص',
+    category: raw.category || 'medicines',
+    dispensingType: dispensing,
+    priceKwd: Number(raw.priceKwd) || 0,
+    stockQty: Math.max(0, Math.round(Number(raw.stockQty) || 0)),
+    requiresPrescription: dispensing !== 'otc',
+    requiresFridge: Boolean(raw.requiresFridge),
+    isFavorite: Boolean(raw.isFavorite),
+    imageUrl: raw.imageUrl || '',
+    expiryDate: raw.expiryDate ?? null,
+    discountPriceKwd:
+      typeof raw.discountPriceKwd === 'number' && Number.isFinite(raw.discountPriceKwd)
+        ? raw.discountPriceKwd
+        : null,
+    discountStartIso: raw.discountStartIso ?? null,
+    discountEndIso: raw.discountEndIso ?? null,
+    updatedBy: raw.updatedBy || '',
+    createdAt: Timestamp.fromMillis(
+      typeof raw.createdAtMs === 'number' && raw.createdAtMs > 0 ? raw.createdAtMs : now,
+    ),
+    updatedAt: Timestamp.fromMillis(
+      typeof raw.updatedAtMs === 'number' && raw.updatedAtMs > 0 ? raw.updatedAtMs : now,
+    ),
+  };
+}
+
+function productToCompact(p: Product, uid: string): CompactChunkProduct {
+  const cleanId = sanitizeDocId(p.id);
+  const dispensing = resolveDispensingType(p);
+  const now = Date.now();
+  const createdMs = p.createdAt?.toMillis?.() || now;
+  const updatedMs = now;
+  return {
+    id: cleanId,
+    barcode: (p.barcode || cleanId).trim().slice(0, 64) || cleanId.slice(0, 64),
+    nameAr: (p.nameAr || p.nameEn || 'صنف صيدلاني').trim().slice(0, 160) || 'صنف صيدلاني',
+    nameEn: (p.nameEn || p.nameAr || 'Pharmacy Item').trim().slice(0, 160) || 'Pharmacy Item',
+    activeIngredient: (p.activeIngredient || 'غير محدد').trim().slice(0, 160) || 'غير محدد',
+    dosageForm: (p.dosageForm || 'أقراص').trim().slice(0, 80) || 'أقراص',
+    category: p.category || 'medicines',
+    dispensingType: dispensing,
+    priceKwd: Math.min(100000, Math.max(0, Number(p.priceKwd) || 0)),
+    stockQty: Math.min(1000000, Math.max(0, Math.round(Number(p.stockQty) || 0))),
+    requiresPrescription: dispensing !== 'otc',
+    requiresFridge: Boolean(p.requiresFridge),
+    isFavorite: Boolean(p.isFavorite),
+    imageUrl:
+      p.imageUrl && !isOutdatedOrMockupImage(p.imageUrl)
+        ? p.imageUrl.trim().slice(0, 500)
+        : '',
+    expiryDate: p.expiryDate ? String(p.expiryDate).trim().slice(0, 40) : null,
+    discountPriceKwd:
+      typeof p.discountPriceKwd === 'number' && Number.isFinite(p.discountPriceKwd)
+        ? Math.min(100000, Math.max(0, p.discountPriceKwd))
+        : null,
+    discountStartIso: p.discountStartIso ?? null,
+    discountEndIso: p.discountEndIso ?? null,
+    updatedBy: uid || p.updatedBy || '',
+    createdAtMs: createdMs,
+    updatedAtMs: updatedMs,
+  };
+}
+
+function getChunkIdForProduct(productId: string): string | undefined {
+  return productToChunkId.get(productId) || productToChunkId.get(sanitizeDocId(productId));
+}
+
+export function isProductInBundledChunk(productId: string): boolean {
+  return Boolean(getChunkIdForProduct(productId));
+}
+
+function rebuildProductToChunkIndex(): void {
+  productToChunkId.clear();
+  for (const [chunkId, chunk] of catalogChunkDocs.entries()) {
+    for (const itemId of Object.keys(chunk.items)) {
+      productToChunkId.set(itemId, chunkId);
+    }
   }
-  return false;
+}
+
+function rebuildCostToChunkIndex(): void {
+  costToChunkId.clear();
+  for (const [chunkId, chunk] of costChunkDocs.entries()) {
+    for (const itemId of Object.keys(chunk.costs)) {
+      costToChunkId.set(itemId, chunkId);
+    }
+  }
+}
+
+function buildMergedProductList(): Product[] {
+  const merged = new Map<string, Product>();
+  for (const [id, prod] of legacyProductDocs.entries()) {
+    merged.set(id, prod);
+  }
+  for (const chunk of catalogChunkDocs.values()) {
+    for (const [itemId, compact] of Object.entries(chunk.items)) {
+      const prod = compactToProduct({ ...compact, id: compact.id || itemId });
+      merged.set(prod.id, prod);
+    }
+  }
+  cachedMergedProducts.clear();
+  for (const [id, p] of merged.entries()) {
+    cachedMergedProducts.set(id, p);
+  }
+  const arr = Array.from(merged.values());
+  arr.sort((a, b) => (a.nameAr < b.nameAr ? -1 : a.nameAr > b.nameAr ? 1 : 0));
+  return arr;
+}
+
+function buildMergedCostMap(): Record<string, number> {
+  const next: Record<string, number> = {};
+  for (const [id, val] of legacyCostDocs.entries()) {
+    next[id] = val;
+  }
+  for (const chunk of costChunkDocs.values()) {
+    for (const [id, val] of Object.entries(chunk.costs)) {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        next[id] = val;
+      }
+    }
+  }
+  return next;
+}
+
+async function hydrateCatalogRegistryIfNeeded(): Promise<void> {
+  if (catalogRegistryHydrated) return;
+  const snap = await withTimeout(
+    getDocs(query(collection(db, 'catalog_chunks'), limit(150))),
+    10000,
+  );
+  catalogChunkDocs.clear();
+  for (const d of snap.docs) {
+    const data = d.data() as { chunkId?: string; items?: Record<string, CompactChunkProduct> };
+    catalogChunkDocs.set(d.id, {
+      chunkId: data.chunkId || d.id,
+      items: data.items ? { ...data.items } : {},
+    });
+  }
+  rebuildProductToChunkIndex();
+  catalogRegistryHydrated = true;
+}
+
+async function hydrateCostRegistryIfNeeded(): Promise<void> {
+  if (costRegistryHydrated) return;
+  const snap = await withTimeout(
+    getDocs(query(collection(db, 'cost_chunks'), limit(30))),
+    10000,
+  );
+  costChunkDocs.clear();
+  for (const d of snap.docs) {
+    const data = d.data() as { chunkId?: string; costs?: Record<string, number> };
+    costChunkDocs.set(d.id, {
+      chunkId: data.chunkId || d.id,
+      costs: data.costs ? { ...data.costs } : {},
+    });
+  }
+  rebuildCostToChunkIndex();
+  costRegistryHydrated = true;
+}
+
+async function upsertIntoCatalogChunks(
+  items: CompactChunkProduct[],
+  uid: string,
+  onChunkProgress?: (processed: number, total: number) => void,
+): Promise<void> {
+  if (items.length === 0) return;
+  await hydrateCatalogRegistryIfNeeded();
+
+  // Deduplicate incoming items by cleanId
+  const deduped = new Map<string, CompactChunkProduct>();
+  for (const raw of items) {
+    const cleanId = sanitizeDocId(raw.id);
+    deduped.set(cleanId, { ...raw, id: cleanId });
+  }
+  const uniqueItems = Array.from(deduped.values());
+
+  const existingChunkIds = new Set<string>(catalogChunkDocs.keys());
+  const workingChunks = new Map<string, Record<string, CompactChunkProduct>>();
+  for (const [cid, cdata] of catalogChunkDocs.entries()) {
+    workingChunks.set(cid, { ...cdata.items });
+  }
+  const localIndex = new Map<string, string>(productToChunkId);
+  const dirtyChunkIds = new Set<string>();
+  const chunkItemDelta = new Map<string, number>();
+
+  for (const item of uniqueItems) {
+    let targetChunkId = localIndex.get(item.id);
+    if (!targetChunkId || !workingChunks.has(targetChunkId)) {
+      // Look for an existing non-full chunk
+      targetChunkId = undefined;
+      for (const [cid, cmap] of workingChunks.entries()) {
+        if (Object.keys(cmap).length < CATALOG_CHUNK_CAPACITY) {
+          targetChunkId = cid;
+          break;
+        }
+      }
+      if (!targetChunkId) {
+        targetChunkId = nextChunkDocId('chunk');
+        workingChunks.set(targetChunkId, {});
+      }
+    }
+
+    const chunkMap = workingChunks.get(targetChunkId)!;
+    const prevItem = chunkMap[item.id];
+    chunkMap[item.id] = {
+      ...item,
+      createdAtMs: prevItem?.createdAtMs || item.createdAtMs || Date.now(),
+      updatedAtMs: Date.now(),
+      updatedBy: uid,
+    };
+    localIndex.set(item.id, targetChunkId);
+    dirtyChunkIds.add(targetChunkId);
+    chunkItemDelta.set(targetChunkId, (chunkItemDelta.get(targetChunkId) || 0) + 1);
+  }
+
+  const dirtyList = Array.from(dirtyChunkIds);
+  const DOCS_PER_BATCH = 8;
+  let processedItems = 0;
+
+  for (let i = 0; i < dirtyList.length; i += DOCS_PER_BATCH) {
+    const slice = dirtyList.slice(i, i + DOCS_PER_BATCH);
+    const buildChunkBatch = () => {
+      const batch = writeBatch(db);
+      for (const chunkId of slice) {
+        const itemsMap = workingChunks.get(chunkId)!;
+        const count = Object.keys(itemsMap).length;
+        const ref = doc(db, 'catalog_chunks', chunkId);
+        if (existingChunkIds.has(chunkId)) {
+          batch.update(ref, {
+            items: itemsMap,
+            itemCount: count,
+            updatedBy: uid,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(ref, {
+            chunkId,
+            items: itemsMap,
+            itemCount: count,
+            updatedBy: uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      return batch;
+    };
+
+    try {
+      await withTimeout(
+        buildChunkBatch().commit(),
+        20000,
+        'انتهت مهلة حفظ حزمة الأصناف السحابية (أو تم بلوغ الحد اليومي لعمليات الكتابة في Firebase).',
+      );
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : '';
+      if (msg.includes('انتهت مهلة') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+        throw firstErr;
+      }
+      await new Promise((r) => setTimeout(r, 450));
+      await withTimeout(
+        buildChunkBatch().commit(),
+        20000,
+        'انتهت مهلة حفظ حزمة الأصناف السحابية، يرجى المحاولة مرة أخرى.',
+      );
+    }
+
+    // Persist committed chunk state into local registries
+    for (const chunkId of slice) {
+      catalogChunkDocs.set(chunkId, {
+        chunkId,
+        items: workingChunks.get(chunkId)!,
+      });
+      existingChunkIds.add(chunkId);
+      processedItems += chunkItemDelta.get(chunkId) || 0;
+    }
+    rebuildProductToChunkIndex();
+    onChunkProgress?.(Math.min(processedItems, uniqueItems.length), uniqueItems.length);
+  }
+}
+
+async function upsertIntoCostChunks(
+  entries: Array<{ id: string; costPriceKwd: number }>,
+  uid: string,
+): Promise<void> {
+  if (entries.length === 0) return;
+  await hydrateCostRegistryIfNeeded();
+
+  const deduped = new Map<string, number>();
+  for (const e of entries) {
+    const cleanId = sanitizeDocId(e.id);
+    if (typeof e.costPriceKwd === 'number' && Number.isFinite(e.costPriceKwd) && e.costPriceKwd >= 0) {
+      deduped.set(cleanId, Math.min(100000, Math.max(0, e.costPriceKwd)));
+    }
+  }
+  if (deduped.size === 0) return;
+
+  const existingChunkIds = new Set<string>(costChunkDocs.keys());
+  const workingChunks = new Map<string, Record<string, number>>();
+  for (const [cid, cdata] of costChunkDocs.entries()) {
+    workingChunks.set(cid, { ...cdata.costs });
+  }
+  const localIndex = new Map<string, string>(costToChunkId);
+  const dirtyChunkIds = new Set<string>();
+
+  for (const [cleanId, costVal] of deduped.entries()) {
+    let targetChunkId = localIndex.get(cleanId);
+    if (!targetChunkId || !workingChunks.has(targetChunkId)) {
+      targetChunkId = undefined;
+      for (const [cid, cmap] of workingChunks.entries()) {
+        if (Object.keys(cmap).length < COST_CHUNK_CAPACITY) {
+          targetChunkId = cid;
+          break;
+        }
+      }
+      if (!targetChunkId) {
+        targetChunkId = nextChunkDocId('cost');
+        workingChunks.set(targetChunkId, {});
+      }
+    }
+
+    workingChunks.get(targetChunkId)![cleanId] = costVal;
+    localIndex.set(cleanId, targetChunkId);
+    dirtyChunkIds.add(targetChunkId);
+  }
+
+  const dirtyList = Array.from(dirtyChunkIds);
+  const DOCS_PER_BATCH = 8;
+  for (let i = 0; i < dirtyList.length; i += DOCS_PER_BATCH) {
+    const slice = dirtyList.slice(i, i + DOCS_PER_BATCH);
+    const batch = writeBatch(db);
+    for (const chunkId of slice) {
+      const costsMap = workingChunks.get(chunkId)!;
+      const count = Object.keys(costsMap).length;
+      const ref = doc(db, 'cost_chunks', chunkId);
+      if (existingChunkIds.has(chunkId)) {
+        batch.update(ref, {
+          costs: costsMap,
+          itemCount: count,
+          updatedBy: uid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(ref, {
+          chunkId,
+          costs: costsMap,
+          itemCount: count,
+          updatedBy: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    await withTimeout(
+      batch.commit(),
+      25000,
+      'انتهت مهلة حفظ حزمة أسعار التكلفة في السحابة.',
+    );
+
+    for (const chunkId of slice) {
+      costChunkDocs.set(chunkId, {
+        chunkId,
+        costs: workingChunks.get(chunkId)!,
+      });
+      existingChunkIds.add(chunkId);
+    }
+    rebuildCostToChunkIndex();
+  }
+}
+
+export function isValidRealBoxImage(imageUrl: string): boolean {
+  const trimmed = (imageUrl || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/src/assets/')) return false;
+  if (
+    trimmed.startsWith('data:image/jpeg') ||
+    trimmed.startsWith('data:image/jpg') ||
+    trimmed.startsWith('data:image/png') ||
+    trimmed.startsWith('data:image/webp')
+  ) {
+    return true;
+  }
+  if (trimmed.startsWith('media:')) {
+    return trimmed.includes('?v=upload_') || trimmed.includes('?v=box_');
+  }
+  return trimmed.startsWith('https://') || trimmed.startsWith('http://');
+}
+
+export function isOutdatedOrMockupImage(imageUrl: string): boolean {
+  return !isValidRealBoxImage(imageUrl);
+}
+
+export function clearLocalMediaCache(): void {
+  mediaMemoryCache.clear();
+  mediaVersionCache.clear();
 }
 
 export function subscribeProducts(
   onData: (products: Product[]) => void,
 ): Unsubscribe {
-  const path = 'products';
-  const q = query(collection(db, path), orderBy('nameAr'), limit(3500));
-  return onSnapshot(
-    q,
+  let chunksReady = false;
+  let legacyReady = false;
+
+  const emitIfReady = () => {
+    if (!chunksReady || !legacyReady) return;
+    onData(buildMergedProductList());
+  };
+
+  const chunksQuery = query(collection(db, 'catalog_chunks'), limit(150));
+  const unsubChunks = onSnapshot(
+    chunksQuery,
     (snapshot) => {
-      const list: Product[] = snapshot.docs.map((d) => {
+      catalogChunkDocs.clear();
+      for (const d of snapshot.docs) {
+        const data = d.data() as {
+          chunkId?: string;
+          items?: Record<string, CompactChunkProduct>;
+        };
+        catalogChunkDocs.set(d.id, {
+          chunkId: data.chunkId || d.id,
+          items: data.items ? { ...data.items } : {},
+        });
+      }
+      rebuildProductToChunkIndex();
+      catalogRegistryHydrated = true;
+      chunksReady = true;
+      emitIfReady();
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'catalog_chunks');
+    },
+  );
+
+  const legacyQuery = query(
+    collection(db, 'products'),
+    orderBy('nameAr'),
+    limit(8000),
+  );
+  const unsubLegacy = onSnapshot(
+    legacyQuery,
+    (snapshot) => {
+      legacyProductDocs.clear();
+      legacyProductIdSet.clear();
+      for (const d of snapshot.docs) {
         const raw = d.data() as Omit<Product, 'id'>;
-        return {
+        legacyProductIdSet.add(d.id);
+        legacyProductDocs.set(d.id, {
           ...raw,
           id: d.id,
           dispensingType: resolveDispensingType(raw),
-        };
-      });
-      onData(list);
+        });
+      }
+      legacyReady = true;
+      emitIfReady();
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      handleFirestoreError(error, OperationType.LIST, 'products');
     },
   );
+
+  return () => {
+    unsubChunks();
+    unsubLegacy();
+  };
+}
+
+export function subscribeProductCosts(
+  onData: (costMap: Record<string, number>) => void,
+): Unsubscribe {
+  let chunksReady = false;
+  let legacyReady = false;
+
+  const emitIfReady = () => {
+    if (!chunksReady || !legacyReady) return;
+    onData(buildMergedCostMap());
+  };
+
+  const chunksQuery = query(collection(db, 'cost_chunks'), limit(30));
+  const unsubChunks = onSnapshot(
+    chunksQuery,
+    (snapshot) => {
+      costChunkDocs.clear();
+      for (const d of snapshot.docs) {
+        const data = d.data() as { chunkId?: string; costs?: Record<string, number> };
+        costChunkDocs.set(d.id, {
+          chunkId: data.chunkId || d.id,
+          costs: data.costs ? { ...data.costs } : {},
+        });
+      }
+      rebuildCostToChunkIndex();
+      costRegistryHydrated = true;
+      chunksReady = true;
+      emitIfReady();
+    },
+    () => {
+      chunksReady = true;
+      emitIfReady();
+    },
+  );
+
+  const legacyQuery = query(collection(db, 'product_costs'), limit(3500));
+  const unsubLegacy = onSnapshot(
+    legacyQuery,
+    (snapshot) => {
+      legacyCostDocs.clear();
+      legacyCostIdSet.clear();
+      for (const d of snapshot.docs) {
+        const data = d.data() as { costPriceKwd?: number };
+        legacyCostIdSet.add(d.id);
+        if (typeof data.costPriceKwd === 'number' && Number.isFinite(data.costPriceKwd)) {
+          legacyCostDocs.set(d.id, data.costPriceKwd);
+        }
+      }
+      legacyReady = true;
+      emitIfReady();
+    },
+    () => {
+      legacyReady = true;
+      emitIfReady();
+    },
+  );
+
+  return () => {
+    unsubChunks();
+    unsubLegacy();
+  };
+}
+
+export async function saveProductCost(
+  productId: string,
+  costPriceKwd: number,
+  uid: string,
+): Promise<void> {
+  const cleanId = sanitizeDocId(productId);
+  const path = `cost_chunks/${cleanId}`;
+  const safeCost = Math.min(100000, Math.max(0, Number(costPriceKwd) || 0));
+  try {
+    await upsertIntoCostChunks([{ id: cleanId, costPriceKwd: safeCost }], uid);
+    if (legacyCostIdSet.has(cleanId)) {
+      await firestoreRestCommitDeletes([`product_costs/${cleanId}`]).catch(() => {});
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
 }
 
 export async function loadProductMediaMap(
@@ -96,6 +678,8 @@ export async function loadProductMediaMap(
   for (const item of mediaItems) {
     const id = typeof item === 'string' ? item : item.id;
     const ref = typeof item === 'string' ? `media:${item}` : item.ref;
+    if (!ref || isOutdatedOrMockupImage(ref)) continue;
+
     const mediaDocId = ref.startsWith('media:')
       ? ref.slice('media:'.length).split('?')[0] || id
       : id;
@@ -115,7 +699,6 @@ export async function loadProductMediaMap(
 
   const path = 'product_media';
   try {
-    // Targeted chunked documentId queries load exact docs even past 800+ products
     const CHUNK = 30;
     for (let i = 0; i < toFetch.length; i += CHUNK) {
       const chunk = toFetch.slice(i, i + CHUNK);
@@ -123,7 +706,7 @@ export async function loadProductMediaMap(
         collection(db, path),
         where(documentId(), 'in', chunk),
       );
-      const snap = await getDocs(q);
+      const snap = await withTimeout(getDocs(q), 8000);
       for (const d of snap.docs) {
         const data = d.data() as ProductMedia;
         if (data.dataUrl) {
@@ -133,8 +716,8 @@ export async function loadProductMediaMap(
         }
       }
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+  } catch {
+    // Non-fatal: missing image falls back cleanly to dosage-form card
   }
   return result;
 }
@@ -148,13 +731,29 @@ export async function saveProductMedia(
   versionRef?: string,
 ): Promise<void> {
   const cleanId = sanitizeDocId(productId);
-  const safeDataUrl = dataUrl.slice(0, 150000);
+  let safeDataUrl = dataUrl;
+  let safeMime = mimeType;
+
+  if (safeDataUrl.length > 148_000) {
+    try {
+      const blob = await (await fetch(safeDataUrl)).blob();
+      const compressed = await compressImageFile(blob, 360, 0.72);
+      safeDataUrl = compressed.dataUrl;
+      safeMime = compressed.mimeType;
+    } catch {
+      // Fallback handled below
+    }
+  }
+  if (safeDataUrl.length > 150_000) {
+    throw new Error('حجم الصورة كبير جداً، يرجى اختيار صورة أصغر.');
+  }
+
   const path = `product_media/${cleanId}`;
   try {
     await setDoc(doc(db, 'product_media', cleanId), {
       productId: cleanId,
       dataUrl: safeDataUrl,
-      mimeType: mimeType.slice(0, 40),
+      mimeType: safeMime.slice(0, 40),
       source,
       updatedBy: uid,
       updatedAt: serverTimestamp(),
@@ -178,6 +777,72 @@ export async function deleteProductMedia(productId: string): Promise<void> {
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
+}
+
+async function updateSingleFieldInChunkOrLegacy(
+  productId: string,
+  patch: Partial<CompactChunkProduct>,
+  uid: string,
+): Promise<void> {
+  const cleanId = sanitizeDocId(productId);
+  const chunkId = getChunkIdForProduct(productId);
+
+  if (chunkId && catalogChunkDocs.has(chunkId)) {
+    const chunk = catalogChunkDocs.get(chunkId)!;
+    const itemKey = chunk.items[productId] ? productId : cleanId;
+    const existingItem = chunk.items[itemKey];
+    if (existingItem) {
+      const nextItems: Record<string, CompactChunkProduct> = {
+        ...chunk.items,
+        [itemKey]: {
+          ...existingItem,
+          ...patch,
+          updatedBy: uid,
+          updatedAtMs: Date.now(),
+        },
+      };
+      await withTimeout(
+        updateDoc(doc(db, 'catalog_chunks', chunkId), {
+          items: nextItems,
+          itemCount: Object.keys(nextItems).length,
+          updatedBy: uid,
+          updatedAt: serverTimestamp(),
+        }),
+        15000,
+      );
+      catalogChunkDocs.set(chunkId, { chunkId, items: nextItems });
+      return;
+    }
+  }
+
+  await withTimeout(
+    updateDoc(doc(db, 'products', productId), {
+      ...patch,
+      updatedBy: uid,
+      updatedAt: serverTimestamp(),
+    }),
+    15000,
+  );
+}
+
+export async function saveProductQuickPhoto(
+  productId: string,
+  file: File | Blob,
+  uid: string,
+): Promise<{ imageUrl: string; dataUrl: string }> {
+  const cleanId = sanitizeDocId(productId);
+  const compressed = await compressImageFile(file, 360, 0.78);
+  const imageUrl = `media:${cleanId}?v=upload_${Date.now()}`;
+  await saveProductMedia(
+    cleanId,
+    compressed.dataUrl,
+    compressed.mimeType,
+    'upload',
+    uid,
+    imageUrl,
+  );
+  await updateSingleFieldInChunkOrLegacy(productId, { imageUrl }, uid);
+  return { imageUrl, dataUrl: compressed.dataUrl };
 }
 
 export async function lookupAndAttachAutoImage(
@@ -207,22 +872,28 @@ export async function lookupAndAttachAutoImage(
       dataUrl?: string;
       mimeType?: string;
     };
-    if (data.found && data.dataUrl && data.dataUrl.length <= 149000) {
-      const imageRef = `media:${cleanId}?v=2_${Date.now()}`;
+    if (data.found && data.dataUrl) {
+      let finalDataUrl = data.dataUrl;
+      let finalMime = data.mimeType || 'image/jpeg';
+      if (finalDataUrl.length > 148_000) {
+        const blob = await (await fetch(finalDataUrl)).blob();
+        const compressed = await compressImageFile(blob, 360, 0.76);
+        finalDataUrl = compressed.dataUrl;
+        finalMime = compressed.mimeType;
+      }
+      if (finalDataUrl.length > 149_000) return null;
+
+      const imageRef = `media:${cleanId}?v=box_${Date.now()}`;
       await saveProductMedia(
         cleanId,
-        data.dataUrl,
-        data.mimeType || 'image/jpeg',
+        finalDataUrl,
+        finalMime,
         'auto',
         uid,
         imageRef,
       );
-      await updateDoc(doc(db, 'products', productId), {
-        imageUrl: imageRef,
-        updatedBy: uid,
-        updatedAt: serverTimestamp(),
-      });
-      return { imageRef, dataUrl: data.dataUrl };
+      await updateSingleFieldInChunkOrLegacy(productId, { imageUrl: imageRef }, uid);
+      return { imageRef, dataUrl: finalDataUrl };
     }
     return null;
   } catch {
@@ -240,6 +911,7 @@ export interface UpsertProductPayload {
   category: ProductCategory;
   dispensingType?: DispensingType;
   priceKwd: number;
+  costPriceKwd?: number | null;
   stockQty: number;
   requiresPrescription: boolean;
   requiresFridge: boolean;
@@ -256,15 +928,22 @@ export interface UpsertProductPayload {
 export async function saveProduct(
   payload: UpsertProductPayload,
   uid: string,
-  autoFetchImageIfEmpty = true,
+  autoFetchImageIfEmpty = false,
+  saveCostForOwner = false,
+  onImageAttached?: (productId: string, imageRef: string, dataUrl: string) => void,
 ): Promise<string> {
-  const cleanId = sanitizeDocId(
-    payload.id || `prod_${payload.barcode}_${Date.now()}`,
-  );
-  const path = `products/${cleanId}`;
-  const docRef = doc(db, 'products', cleanId);
+  const rawId = payload.id || `prod_${payload.barcode}_${Date.now()}`;
+  const cleanId = sanitizeDocId(rawId);
+  const path = `catalog_chunks/${cleanId}`;
 
   let finalImageUrl = (payload.imageUrl || '').slice(0, 500);
+  if (
+    finalImageUrl &&
+    (finalImageUrl.startsWith('data:') || isOutdatedOrMockupImage(finalImageUrl))
+  ) {
+    finalImageUrl = '';
+  }
+
   if (payload.removeImage) {
     finalImageUrl = '';
     await deleteProductMedia(cleanId).catch(() => {});
@@ -284,41 +963,88 @@ export async function saveProduct(
     payload.dispensingType ||
     (payload.requiresPrescription ? 'prescription' : 'otc');
 
-  try {
-    const existingSnap = await getDoc(docRef);
-    const baseFields = {
-      barcode: payload.barcode.trim().slice(0, 64),
-      nameAr: payload.nameAr.trim().slice(0, 160),
-      nameEn: payload.nameEn.trim().slice(0, 160),
-      activeIngredient: payload.activeIngredient.trim().slice(0, 160),
-      dosageForm: payload.dosageForm.trim().slice(0, 80),
-      category: payload.category,
-      dispensingType,
-      priceKwd: Math.max(0, Number(payload.priceKwd) || 0),
-      stockQty: Math.max(0, Math.round(Number(payload.stockQty) || 0)),
-      requiresPrescription: dispensingType !== 'otc',
-      requiresFridge: Boolean(payload.requiresFridge),
-      isFavorite: Boolean(payload.isFavorite),
-      imageUrl: finalImageUrl,
-      expiryDate: payload.expiryDate ? payload.expiryDate.trim().slice(0, 40) : null,
-      discountPriceKwd:
-        typeof payload.discountPriceKwd === 'number'
-          ? Math.max(0, payload.discountPriceKwd)
-          : null,
-      discountStartIso: payload.discountStartIso || null,
-      discountEndIso: payload.discountEndIso || null,
-      updatedBy: uid,
-      updatedAt: serverTimestamp(),
-    };
+  const safeBarcode = (payload.barcode || cleanId).trim().slice(0, 64) || cleanId.slice(0, 64);
+  const safeNameAr = (payload.nameAr || payload.nameEn || 'صنف صيدلاني').trim().slice(0, 160);
+  const safeNameEn = (payload.nameEn || payload.nameAr || 'Pharmacy Item').trim().slice(0, 160);
+  const safeIng = (payload.activeIngredient || 'غير محدد').trim().slice(0, 160) || 'غير محدد';
+  const safeForm = (payload.dosageForm || 'أقراص').trim().slice(0, 80) || 'أقراص';
+  const prevProd = cachedMergedProducts.get(rawId) || cachedMergedProducts.get(cleanId);
+  const now = Date.now();
 
-    if (existingSnap.exists()) {
-      await updateDoc(docRef, baseFields);
+  const compactItem: CompactChunkProduct = {
+    id: cleanId,
+    barcode: safeBarcode,
+    nameAr: safeNameAr,
+    nameEn: safeNameEn,
+    activeIngredient: safeIng,
+    dosageForm: safeForm,
+    category: payload.category,
+    dispensingType,
+    priceKwd: Math.min(100000, Math.max(0, Number(payload.priceKwd) || 0)),
+    stockQty: Math.min(1000000, Math.max(0, Math.round(Number(payload.stockQty) || 0))),
+    requiresPrescription: dispensingType !== 'otc',
+    requiresFridge: Boolean(payload.requiresFridge),
+    isFavorite: Boolean(payload.isFavorite),
+    imageUrl: finalImageUrl,
+    expiryDate: payload.expiryDate ? payload.expiryDate.trim().slice(0, 40) : null,
+    discountPriceKwd:
+      typeof payload.discountPriceKwd === 'number' && Number.isFinite(payload.discountPriceKwd)
+        ? Math.min(100000, Math.max(0, payload.discountPriceKwd))
+        : null,
+    discountStartIso: payload.discountStartIso || null,
+    discountEndIso: payload.discountEndIso || null,
+    updatedBy: uid,
+    createdAtMs: prevProd?.createdAt?.toMillis?.() || now,
+    updatedAtMs: now,
+  };
+
+  try {
+    await hydrateCatalogRegistryIfNeeded();
+    const hasOpenChunkOrIsBundled =
+      isProductInBundledChunk(cleanId) ||
+      Array.from(catalogChunkDocs.values()).some(
+        (c) => Object.keys(c.items).length < CATALOG_CHUNK_CAPACITY,
+      );
+
+    // If updating a legacy item and no bundled chunk exists yet, update legacy doc safely (so price-only staff succeed without chunk create perm)
+    if (!hasOpenChunkOrIsBundled && legacyProductIdSet.has(rawId)) {
+      await withTimeout(
+        updateDoc(doc(db, 'products', rawId), {
+          barcode: compactItem.barcode,
+          nameAr: compactItem.nameAr,
+          nameEn: compactItem.nameEn,
+          activeIngredient: compactItem.activeIngredient,
+          dosageForm: compactItem.dosageForm,
+          category: compactItem.category,
+          dispensingType: compactItem.dispensingType,
+          priceKwd: compactItem.priceKwd,
+          stockQty: compactItem.stockQty,
+          requiresPrescription: compactItem.requiresPrescription,
+          requiresFridge: compactItem.requiresFridge,
+          isFavorite: compactItem.isFavorite,
+          imageUrl: compactItem.imageUrl,
+          expiryDate: compactItem.expiryDate,
+          discountPriceKwd: compactItem.discountPriceKwd,
+          discountStartIso: compactItem.discountStartIso,
+          discountEndIso: compactItem.discountEndIso,
+          updatedBy: uid,
+          updatedAt: serverTimestamp(),
+        }),
+        12000,
+      );
     } else {
-      await setDoc(docRef, {
-        id: cleanId,
-        ...baseFields,
-        createdAt: serverTimestamp(),
-      });
+      await upsertIntoCatalogChunks([compactItem], uid);
+      if (legacyProductIdSet.has(rawId)) {
+        await firestoreRestCommitDeletes([`products/${rawId}`]).catch(() => {});
+      }
+    }
+
+    if (
+      saveCostForOwner &&
+      typeof payload.costPriceKwd === 'number' &&
+      Number.isFinite(payload.costPriceKwd)
+    ) {
+      await saveProductCost(cleanId, payload.costPriceKwd, uid);
     }
 
     if (
@@ -329,12 +1055,16 @@ export async function saveProduct(
     ) {
       void lookupAndAttachAutoImage(
         cleanId,
-        baseFields.nameEn,
-        baseFields.nameAr,
-        baseFields.activeIngredient,
+        compactItem.nameEn,
+        compactItem.nameAr,
+        compactItem.activeIngredient,
         uid,
-        { barcode: baseFields.barcode },
-      );
+        { barcode: compactItem.barcode },
+      ).then((res) => {
+        if (res) {
+          onImageAttached?.(cleanId, res.imageRef, res.dataUrl);
+        }
+      });
     }
 
     return cleanId;
@@ -343,89 +1073,594 @@ export async function saveProduct(
   }
 }
 
+export interface BatchImportRowInput {
+  targetId: string;
+  isExisting: boolean;
+  barcode: string;
+  nameAr: string;
+  nameEn: string;
+  activeIngredient: string;
+  dosageForm: string;
+  category: ProductCategory;
+  dispensingType: DispensingType;
+  priceKwd: number;
+  costPriceKwd?: number | null;
+  stockQty: number;
+  requiresFridge: boolean;
+  isFavorite: boolean;
+  imageUrl: string;
+  expiryDate: string | null;
+  discountPriceKwd?: number | null;
+  discountStartIso?: string | null;
+  discountEndIso?: string | null;
+}
+
 /**
- * High-speed Firestore writeBatch importer for thousands of Excel/CSV items
- * without freezing the browser thread.
+ * Bundled Cloud Importer: Packs 200 items per catalog_chunks doc & 1500 costs per cost_chunks doc,
+ * reducing 2,270-item Excel imports from ~4,540 writes down to ~14 Firestore writes!
  */
 export async function batchImportProducts(
-  rows: Array<{
-    targetId: string;
-    isExisting: boolean;
-    barcode: string;
-    nameAr: string;
-    nameEn: string;
-    activeIngredient: string;
-    dosageForm: string;
-    category: ProductCategory;
-    dispensingType: DispensingType;
-    priceKwd: number;
-    stockQty: number;
-    requiresFridge: boolean;
-    isFavorite: boolean;
-    imageUrl: string;
-    expiryDate: string | null;
-    discountPriceKwd?: number | null;
-    discountStartIso?: string | null;
-    discountEndIso?: string | null;
-  }>,
+  rows: BatchImportRowInput[],
   uid: string,
+  isOwner: boolean,
   onProgress?: (imported: number, total: number) => void,
 ): Promise<number> {
-  const CHUNK_SIZE = 300;
-  let imported = 0;
+  const dedupedMap = new Map<string, BatchImportRowInput>();
+  for (const row of rows) {
+    const cleanId = sanitizeDocId(row.targetId);
+    dedupedMap.set(cleanId, { ...row, targetId: cleanId });
+  }
+  const uniqueRows = Array.from(dedupedMap.values());
+  if (uniqueRows.length === 0) return 0;
 
-  for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
-    const chunk = rows.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
+  const now = Date.now();
+  const compactItems: CompactChunkProduct[] = [];
+  const costEntries: Array<{ id: string; costPriceKwd: number }> = [];
+  const legacyCleanupPaths: string[] = [];
+  const legacyCostCleanupPaths: string[] = [];
 
-    for (const row of chunk) {
-      const cleanId = sanitizeDocId(row.targetId);
-      const ref = doc(db, 'products', cleanId);
-      const baseData = {
-        barcode: row.barcode.trim().slice(0, 64),
-        nameAr: row.nameAr.trim().slice(0, 160),
-        nameEn: row.nameEn.trim().slice(0, 160),
-        activeIngredient: (row.activeIngredient || 'غير محدد').trim().slice(0, 160),
-        dosageForm: (row.dosageForm || 'أقراص').trim().slice(0, 80),
-        category: row.category,
-        dispensingType: row.dispensingType,
-        priceKwd: Math.max(0, Number(row.priceKwd) || 0),
-        stockQty: Math.max(0, Math.round(Number(row.stockQty) || 0)),
-        requiresPrescription: row.dispensingType !== 'otc',
-        requiresFridge: Boolean(row.requiresFridge),
-        isFavorite: Boolean(row.isFavorite),
-        imageUrl: (row.imageUrl || '').slice(0, 500),
-        expiryDate: row.expiryDate ? row.expiryDate.trim().slice(0, 40) : null,
-        discountPriceKwd: row.discountPriceKwd ?? null,
-        discountStartIso: row.discountStartIso ?? null,
-        discountEndIso: row.discountEndIso ?? null,
-        updatedBy: uid,
-        updatedAt: serverTimestamp(),
-      };
+  for (const row of uniqueRows) {
+    const cleanId = row.targetId;
+    const prev = cachedMergedProducts.get(cleanId);
+    const safeNameAr =
+      (row.nameAr || row.nameEn || 'صنف صيدلاني').trim().slice(0, 160) || 'صنف صيدلاني';
+    const safeNameEn =
+      (row.nameEn || row.nameAr || 'Pharmacy Item').trim().slice(0, 160) || 'Pharmacy Item';
+    const safeBarcode =
+      (row.barcode || cleanId).trim().slice(0, 64) || cleanId.slice(0, 64);
+    const safeIng =
+      (row.activeIngredient || 'غير محدد').trim().slice(0, 160) || 'غير محدد';
+    const safeForm =
+      (row.dosageForm || 'أقراص').trim().slice(0, 80) || 'أقراص';
+    const safeImg = isOutdatedOrMockupImage(row.imageUrl)
+      ? ''
+      : row.imageUrl.trim().slice(0, 500);
 
-      if (row.isExisting) {
-        batch.update(ref, baseData);
-      } else {
-        batch.set(ref, {
-          id: cleanId,
-          ...baseData,
-          createdAt: serverTimestamp(),
-        });
-      }
+    compactItems.push({
+      id: cleanId,
+      barcode: safeBarcode,
+      nameAr: safeNameAr,
+      nameEn: safeNameEn,
+      activeIngredient: safeIng,
+      dosageForm: safeForm,
+      category: row.category,
+      dispensingType: row.dispensingType,
+      priceKwd: Math.min(100000, Math.max(0, Number(row.priceKwd) || 0)),
+      stockQty: Math.min(1000000, Math.max(0, Math.round(Number(row.stockQty) || 0))),
+      requiresPrescription: row.dispensingType !== 'otc',
+      requiresFridge: Boolean(row.requiresFridge),
+      isFavorite: Boolean(row.isFavorite),
+      imageUrl: safeImg,
+      expiryDate: row.expiryDate ? row.expiryDate.trim().slice(0, 40) : null,
+      discountPriceKwd:
+        typeof row.discountPriceKwd === 'number' && Number.isFinite(row.discountPriceKwd)
+          ? Math.min(100000, Math.max(0, row.discountPriceKwd))
+          : null,
+      discountStartIso: row.discountStartIso ?? null,
+      discountEndIso: row.discountEndIso ?? null,
+      updatedBy: uid,
+      createdAtMs: prev?.createdAt?.toMillis?.() || now,
+      updatedAtMs: now,
+    });
+
+    if (legacyProductIdSet.has(cleanId) && !cleanId.includes('/')) {
+      legacyCleanupPaths.push(`products/${cleanId}`);
     }
 
-    try {
-      await batch.commit();
-      imported += chunk.length;
-      onProgress?.(imported, rows.length);
-      // Yield back to browser paint thread between large batches
-      await new Promise((resolve) => setTimeout(resolve, 16));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'products');
+    if (
+      isOwner &&
+      typeof row.costPriceKwd === 'number' &&
+      Number.isFinite(row.costPriceKwd) &&
+      row.costPriceKwd >= 0
+    ) {
+      costEntries.push({
+        id: cleanId,
+        costPriceKwd: Math.min(100000, Math.max(0, row.costPriceKwd)),
+      });
+      if (legacyCostIdSet.has(cleanId)) {
+        legacyCostCleanupPaths.push(`product_costs/${cleanId}`);
+      }
     }
   }
 
-  return imported;
+  try {
+    await upsertIntoCatalogChunks(compactItems, uid, onProgress);
+    if (isOwner && costEntries.length > 0) {
+      await upsertIntoCostChunks(costEntries, uid);
+    }
+    onProgress?.(uniqueRows.length, uniqueRows.length);
+
+    // Best-effort cleanup of replaced legacy single docs in small slices
+    for (let i = 0; i < legacyCleanupPaths.length; i += 50) {
+      await firestoreRestCommitDeletes(legacyCleanupPaths.slice(i, i + 50)).catch(() => {});
+    }
+    if (isOwner) {
+      for (let i = 0; i < legacyCostCleanupPaths.length; i += 50) {
+        await firestoreRestCommitDeletes(legacyCostCleanupPaths.slice(i, i + 50)).catch(() => {});
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'catalog_chunks');
+  }
+
+  return uniqueRows.length;
+}
+
+export interface BatchDeleteItemInput {
+  id: string;
+  imageUrl?: string;
+  hasCost?: boolean;
+}
+
+async function firestoreRestCommitDeletes(docPaths: string[]): Promise<void> {
+  if (docPaths.length === 0) return;
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('UNAUTHENTICATED: يرجى تسجيل الدخول أولاً.');
+  }
+
+  const { projectId, databaseId } = getFirestoreRestConfig();
+  const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents:commit`;
+  const body = JSON.stringify({
+    writes: docPaths.map((p) => ({
+      delete: `projects/${projectId}/databases/${databaseId}/documents/${p}`,
+    })),
+  });
+
+  const executeRequest = async (forceRefresh: boolean) => {
+    const token = await user.getIdToken(forceRefresh);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 14000);
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let res = await executeRequest(false);
+  if (res.status === 401) {
+    res = await executeRequest(true);
+  }
+  if (!res.ok) {
+    let status = `HTTP_${res.status}`;
+    let message = res.statusText || 'Firestore delete failed';
+    try {
+      const parsed = (await res.json()) as {
+        error?: { status?: string; message?: string };
+      };
+      if (parsed?.error?.status) status = parsed.error.status;
+      if (parsed?.error?.message) message = parsed.error.message;
+    } catch {
+      // ignore JSON parse error
+    }
+    throw new Error(`${status}: ${message}`);
+  }
+}
+
+async function deleteCostsForProductIds(
+  productIds: string[],
+  isOwner: boolean,
+): Promise<void> {
+  if (!isOwner || productIds.length === 0) return;
+  const uid = auth.currentUser?.uid || '';
+
+  await hydrateCostRegistryIfNeeded().catch(() => {});
+
+  const byCostChunk = new Map<string, string[]>();
+  const legacyCostPaths: string[] = [];
+
+  for (const rawId of productIds) {
+    const cleanId = sanitizeDocId(rawId);
+    const costChunkId = costToChunkId.get(cleanId) || costToChunkId.get(rawId);
+    if (costChunkId && costChunkDocs.has(costChunkId)) {
+      const list = byCostChunk.get(costChunkId) || [];
+      list.push(cleanId);
+      byCostChunk.set(costChunkId, list);
+    }
+    if (legacyCostIdSet.has(cleanId)) {
+      legacyCostPaths.push(`product_costs/${cleanId}`);
+    } else if (legacyCostIdSet.has(rawId) && !rawId.includes('/')) {
+      legacyCostPaths.push(`product_costs/${rawId}`);
+    }
+  }
+
+  const emptyCostChunkPaths: string[] = [];
+  for (const [costChunkId, idsToRemove] of byCostChunk.entries()) {
+    const chunk = costChunkDocs.get(costChunkId);
+    if (!chunk) continue;
+    const nextCosts = { ...chunk.costs };
+    for (const id of idsToRemove) {
+      delete nextCosts[id];
+    }
+    const remainingCount = Object.keys(nextCosts).length;
+    if (remainingCount === 0) {
+      emptyCostChunkPaths.push(`cost_chunks/${costChunkId}`);
+      costChunkDocs.delete(costChunkId);
+    } else {
+      await withTimeout(
+        updateDoc(doc(db, 'cost_chunks', costChunkId), {
+          costs: nextCosts,
+          itemCount: remainingCount,
+          updatedBy: uid,
+          updatedAt: serverTimestamp(),
+        }),
+        15000,
+      );
+      costChunkDocs.set(costChunkId, { chunkId: costChunkId, costs: nextCosts });
+    }
+  }
+  rebuildCostToChunkIndex();
+
+  for (let i = 0; i < emptyCostChunkPaths.length; i += 50) {
+    await firestoreRestCommitDeletes(emptyCostChunkPaths.slice(i, i + 50));
+  }
+  for (let i = 0; i < legacyCostPaths.length; i += 50) {
+    await firestoreRestCommitDeletes(legacyCostPaths.slice(i, i + 50)).catch(() => {});
+  }
+}
+
+export async function batchDeleteProducts(
+  items: Array<string | BatchDeleteItemInput>,
+  isOwner: boolean,
+  onProgress?: (deleted: number, total: number, chunkDeletedIds: string[]) => void,
+  abortRef?: { current: boolean },
+): Promise<number> {
+  const uniqueMap = new Map<string, BatchDeleteItemInput>();
+  for (const item of items) {
+    if (typeof item === 'string') {
+      if (item) uniqueMap.set(item, { id: item });
+    } else if (item?.id) {
+      uniqueMap.set(item.id, item);
+    }
+  }
+  const uniqueItems = Array.from(uniqueMap.values());
+  if (uniqueItems.length === 0) return 0;
+
+  await hydrateCatalogRegistryIfNeeded().catch(() => {});
+  const uid = auth.currentUser?.uid || '';
+  if (!uid) {
+    throw new Error('UNAUTHENTICATED: يرجى تسجيل الدخول أولاً.');
+  }
+
+  let deleted = 0;
+  const bundledGroups = new Map<string, BatchDeleteItemInput[]>();
+  const legacyOnlyItems: BatchDeleteItemInput[] = [];
+  const alsoLegacyIdsForBundled: string[] = [];
+
+  for (const it of uniqueItems) {
+    const cleanId = sanitizeDocId(it.id);
+    mediaMemoryCache.delete(cleanId);
+    mediaVersionCache.delete(cleanId);
+
+    const chunkId = getChunkIdForProduct(it.id);
+    if (chunkId && catalogChunkDocs.has(chunkId)) {
+      const list = bundledGroups.get(chunkId) || [];
+      list.push(it);
+      bundledGroups.set(chunkId, list);
+      if (legacyProductIdSet.has(it.id) || legacyProductIdSet.has(cleanId)) {
+        alsoLegacyIdsForBundled.push(it.id);
+      }
+    } else {
+      legacyOnlyItems.push(it);
+    }
+  }
+
+  // 1. Delete bundled items (1 write or 1 chunk delete per 200 items -> 99% quota savings)
+  for (const [chunkId, groupItems] of bundledGroups.entries()) {
+    if (abortRef?.current) break;
+
+    const chunk = catalogChunkDocs.get(chunkId);
+    if (!chunk) continue;
+
+    const nextItems = { ...chunk.items };
+    const chunkDeletedIds: string[] = [];
+    const mediaPaths: string[] = [];
+
+    for (const it of groupItems) {
+      const cleanId = sanitizeDocId(it.id);
+      delete nextItems[it.id];
+      delete nextItems[cleanId];
+      chunkDeletedIds.push(it.id);
+      if (it.imageUrl && it.imageUrl.startsWith('media:')) {
+        mediaPaths.push(`product_media/${cleanId}`);
+      }
+    }
+
+    const remainingCount = Object.keys(nextItems).length;
+    try {
+      if (remainingCount === 0) {
+        await firestoreRestCommitDeletes([`catalog_chunks/${chunkId}`]);
+        catalogChunkDocs.delete(chunkId);
+      } else {
+        await withTimeout(
+          updateDoc(doc(db, 'catalog_chunks', chunkId), {
+            items: nextItems,
+            itemCount: remainingCount,
+            updatedBy: uid,
+            updatedAt: serverTimestamp(),
+          }),
+          15000,
+        );
+        catalogChunkDocs.set(chunkId, { chunkId, items: nextItems });
+      }
+      rebuildProductToChunkIndex();
+
+      if (mediaPaths.length > 0) {
+        for (let i = 0; i < mediaPaths.length; i += 50) {
+          await firestoreRestCommitDeletes(mediaPaths.slice(i, i + 50)).catch(() => {});
+        }
+      }
+      await deleteCostsForProductIds(chunkDeletedIds, isOwner).catch(() => {});
+
+      deleted += groupItems.length;
+      onProgress?.(deleted, uniqueItems.length, chunkDeletedIds);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `catalog_chunks/${chunkId}`);
+    }
+  }
+
+  // Best-effort remove duplicate legacy docs if bundled items also had old legacy copies
+  if (alsoLegacyIdsForBundled.length > 0 && !abortRef?.current) {
+    const dupPaths = alsoLegacyIdsForBundled
+      .filter((id) => !id.includes('/'))
+      .map((id) => `products/${id}`);
+    for (let i = 0; i < dupPaths.length; i += 50) {
+      await firestoreRestCommitDeletes(dupPaths.slice(i, i + 50)).catch(() => {});
+    }
+  }
+
+  // 2. Delete legacy single-doc products in fast 50-item REST batches
+  const LEGACY_CHUNK = 50;
+  for (let i = 0; i < legacyOnlyItems.length; i += LEGACY_CHUNK) {
+    if (abortRef?.current) break;
+
+    const chunk = legacyOnlyItems.slice(i, i + LEGACY_CHUNK);
+    const chunkIds = chunk.map((it) => it.id);
+
+    try {
+      const prodPaths = chunk
+        .filter((it) => !it.id.includes('/'))
+        .map((it) => `products/${it.id}`);
+
+      if (prodPaths.length === chunk.length) {
+        await firestoreRestCommitDeletes(prodPaths);
+      } else {
+        const b = writeBatch(db);
+        for (const it of chunk) {
+          b.delete(doc(db, 'products', it.id));
+        }
+        await withTimeout(b.commit(), 20000);
+      }
+
+      const companionMediaPaths: string[] = [];
+      for (const it of chunk) {
+        const cleanId = sanitizeDocId(it.id);
+        if (it.imageUrl && it.imageUrl.startsWith('media:')) {
+          companionMediaPaths.push(`product_media/${cleanId}`);
+        }
+      }
+      if (companionMediaPaths.length > 0) {
+        await firestoreRestCommitDeletes(companionMediaPaths).catch(() => {});
+      }
+      await deleteCostsForProductIds(chunkIds, isOwner).catch(() => {});
+
+      deleted += chunk.length;
+      onProgress?.(deleted, uniqueItems.length, chunkIds);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, 'products');
+    }
+  }
+
+  return deleted;
+}
+
+/**
+ * Migrates legacy single-doc /products and /product_costs items into Bundled Cloud Chunks
+ * (200 products/doc and 1500 costs/doc), then removes the old legacy docs so future loads,
+ * imports, and deletes consume ~99% less daily Firestore quota.
+ */
+export async function migrateLegacyToBundledChunks(
+  products: Product[],
+  costMap: Record<string, number>,
+  uid: string,
+  isOwner: boolean,
+  onProgress?: (info: {
+    phase: 'packing' | 'cleanup';
+    done: number;
+    total: number;
+  }) => void,
+  abortRef?: { current: boolean },
+): Promise<{ migrated: number; cleanedLegacy: number }> {
+  await hydrateCatalogRegistryIfNeeded();
+  if (isOwner) {
+    await hydrateCostRegistryIfNeeded().catch(() => {});
+  }
+
+  const legacyProducts = products.filter((p) => !isProductInBundledChunk(p.id));
+  const legacyCostEntries: Array<{ id: string; costPriceKwd: number }> = [];
+  if (isOwner) {
+    for (const [id, costVal] of Object.entries(costMap)) {
+      const cleanId = sanitizeDocId(id);
+      if (
+        !costToChunkId.has(cleanId) &&
+        typeof costVal === 'number' &&
+        Number.isFinite(costVal)
+      ) {
+        legacyCostEntries.push({ id: cleanId, costPriceKwd: costVal });
+      }
+    }
+  }
+
+  if (legacyProducts.length === 0 && legacyCostEntries.length === 0) {
+    return { migrated: 0, cleanedLegacy: 0 };
+  }
+
+  // Stage 1: Pack legacy items into bundled catalog_chunks & cost_chunks
+  const compactItems = legacyProducts.map((p) => productToCompact(p, uid));
+  const totalStage1 = Math.max(1, compactItems.length);
+  onProgress?.({ phase: 'packing', done: 0, total: totalStage1 });
+
+  try {
+    if (compactItems.length > 0) {
+      await upsertIntoCatalogChunks(compactItems, uid, (done, total) => {
+        onProgress?.({ phase: 'packing', done, total });
+      });
+    }
+    if (isOwner && legacyCostEntries.length > 0) {
+      await upsertIntoCostChunks(legacyCostEntries, uid);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'catalog_chunks');
+  }
+
+  // Stage 2: Remove old per-item legacy docs in 50-doc REST batches (zero loss because chunks now hold them)
+  const legacyDocPaths: string[] = [];
+  for (const p of legacyProducts) {
+    if (legacyProductIdSet.has(p.id) && !p.id.includes('/')) {
+      legacyDocPaths.push(`products/${p.id}`);
+    }
+  }
+  if (isOwner) {
+    for (const c of legacyCostEntries) {
+      if (legacyCostIdSet.has(c.id)) {
+        legacyDocPaths.push(`product_costs/${c.id}`);
+      }
+    }
+  }
+
+  let cleanedLegacy = 0;
+  const totalCleanup = legacyDocPaths.length;
+  onProgress?.({ phase: 'cleanup', done: 0, total: totalCleanup });
+
+  for (let i = 0; i < legacyDocPaths.length; i += 50) {
+    if (abortRef?.current) break;
+    const slice = legacyDocPaths.slice(i, i + 50);
+    try {
+      await firestoreRestCommitDeletes(slice);
+      cleanedLegacy += slice.length;
+      onProgress?.({ phase: 'cleanup', done: cleanedLegacy, total: totalCleanup });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, 'products');
+    }
+  }
+
+  return { migrated: legacyProducts.length, cleanedLegacy };
+}
+
+export async function clearRandomAutoImages(
+  products: Product[],
+  uid: string,
+): Promise<number> {
+  const targets = products.filter(
+    (p) =>
+      p.imageUrl &&
+      (p.imageUrl.startsWith('/src/assets/') ||
+        (p.imageUrl.startsWith('media:') &&
+          !p.imageUrl.includes('?v=upload_') &&
+          !p.imageUrl.includes('?v=box_'))),
+  );
+
+  clearLocalMediaCache();
+  if (targets.length === 0) return 0;
+
+  let cleared = 0;
+  const chunkUpdates = new Map<string, string[]>();
+  const legacyTargets: Product[] = [];
+  const allMediaPaths: string[] = [];
+
+  for (const p of targets) {
+    const cleanId = sanitizeDocId(p.id);
+    if (p.imageUrl.startsWith('media:')) {
+      allMediaPaths.push(`product_media/${cleanId}`);
+    }
+    const chunkId = getChunkIdForProduct(p.id);
+    if (chunkId && catalogChunkDocs.has(chunkId)) {
+      const list = chunkUpdates.get(chunkId) || [];
+      list.push(p.id);
+      chunkUpdates.set(chunkId, list);
+    } else {
+      legacyTargets.push(p);
+    }
+  }
+
+  for (const [chunkId, ids] of chunkUpdates.entries()) {
+    const chunk = catalogChunkDocs.get(chunkId);
+    if (!chunk) continue;
+    const nextItems = { ...chunk.items };
+    const now = Date.now();
+    for (const rawId of ids) {
+      const key = nextItems[rawId] ? rawId : sanitizeDocId(rawId);
+      if (nextItems[key]) {
+        nextItems[key] = {
+          ...nextItems[key],
+          imageUrl: '',
+          updatedBy: uid,
+          updatedAtMs: now,
+        };
+      }
+    }
+    await withTimeout(
+      updateDoc(doc(db, 'catalog_chunks', chunkId), {
+        items: nextItems,
+        itemCount: Object.keys(nextItems).length,
+        updatedBy: uid,
+        updatedAt: serverTimestamp(),
+      }),
+      15000,
+    );
+    catalogChunkDocs.set(chunkId, { chunkId, items: nextItems });
+    cleared += ids.length;
+  }
+
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < legacyTargets.length; i += CHUNK_SIZE) {
+    const slice = legacyTargets.slice(i, i + CHUNK_SIZE);
+    const prodBatch = writeBatch(db);
+    for (const p of slice) {
+      prodBatch.update(doc(db, 'products', p.id), {
+        imageUrl: '',
+        updatedBy: uid,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await withTimeout(prodBatch.commit(), 15000);
+    cleared += slice.length;
+  }
+
+  for (let i = 0; i < allMediaPaths.length; i += 50) {
+    await firestoreRestCommitDeletes(allMediaPaths.slice(i, i + 50)).catch(() => {});
+  }
+
+  return cleared;
 }
 
 export async function adjustProductStock(
@@ -433,13 +1668,13 @@ export async function adjustProductStock(
   nextStockQty: number,
   uid: string,
 ): Promise<void> {
-  const path = `products/${productId}`;
+  const path = `catalog_chunks/${productId}`;
   try {
-    await updateDoc(doc(db, 'products', productId), {
-      stockQty: Math.max(0, Math.round(nextStockQty)),
-      updatedBy: uid,
-      updatedAt: serverTimestamp(),
-    });
+    await updateSingleFieldInChunkOrLegacy(
+      productId,
+      { stockQty: Math.max(0, Math.round(nextStockQty)) },
+      uid,
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -450,34 +1685,40 @@ export async function toggleProductFavorite(
   nextFavorite: boolean,
   uid: string,
 ): Promise<void> {
-  const path = `products/${productId}`;
+  const path = `catalog_chunks/${productId}`;
   try {
-    await updateDoc(doc(db, 'products', productId), {
-      isFavorite: nextFavorite,
-      updatedBy: uid,
-      updatedAt: serverTimestamp(),
-    });
+    await updateSingleFieldInChunkOrLegacy(
+      productId,
+      { isFavorite: nextFavorite },
+      uid,
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
-export async function removeProduct(productId: string): Promise<void> {
-  const path = `products/${productId}`;
-  try {
-    await deleteDoc(doc(db, 'products', productId));
-    await deleteProductMedia(productId).catch(() => {});
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+export async function removeProduct(
+  productId: string,
+  isOwner = false,
+  options?: { imageUrl?: string; hasCost?: boolean },
+): Promise<void> {
+  await batchDeleteProducts(
+    [
+      {
+        id: productId,
+        imageUrl: options?.imageUrl,
+        hasCost: options?.hasCost,
+      },
+    ],
+    isOwner,
+  );
 }
 
 export async function seedInitialCatalog(uid: string): Promise<number> {
-  const batch = writeBatch(db);
-  for (const item of INITIAL_PHARMACY_CATALOG) {
+  const now = Date.now();
+  const compactItems: CompactChunkProduct[] = INITIAL_PHARMACY_CATALOG.map((item) => {
     const cleanId = sanitizeDocId(item.id);
-    const ref = doc(db, 'products', cleanId);
-    batch.set(ref, {
+    return {
       id: cleanId,
       barcode: item.barcode,
       nameAr: item.nameAr,
@@ -491,30 +1732,38 @@ export async function seedInitialCatalog(uid: string): Promise<number> {
       requiresPrescription: item.requiresPrescription,
       requiresFridge: item.requiresFridge,
       isFavorite: item.isFavorite,
-      imageUrl: item.imageUrl,
+      imageUrl: '',
       expiryDate: null,
       discountPriceKwd: item.discountPriceKwd ?? null,
       discountStartIso: item.discountStartIso ?? null,
       discountEndIso: item.discountEndIso ?? null,
       updatedBy: uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  }
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+  });
+
   try {
-    await batch.commit();
-    return INITIAL_PHARMACY_CATALOG.length;
+    await upsertIntoCatalogChunks(compactItems, uid);
+    return compactItems.length;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'products');
+    handleFirestoreError(error, OperationType.WRITE, 'catalog_chunks');
   }
 }
 
 // In-App Orders & Prescription Reviews (zero external WhatsApp)
 export function subscribeOrders(
+  options: { uid: string; canViewAll: boolean },
   onData: (orders: PharmacyOrder[]) => void,
 ): Unsubscribe {
   const path = 'orders';
-  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(150));
+  const q = options.canViewAll
+    ? query(collection(db, path), orderBy('createdAt', 'desc'), limit(150))
+    : query(
+        collection(db, path),
+        where('createdByUid', '==', options.uid),
+        limit(100),
+      );
   return onSnapshot(
     q,
     (snapshot) => {
@@ -522,6 +1771,13 @@ export function subscribeOrders(
         ...(d.data() as Omit<PharmacyOrder, 'id'>),
         id: d.id,
       }));
+      if (!options.canViewAll) {
+        list.sort((a, b) => {
+          const ta = a.createdAt?.toMillis?.() || 0;
+          const tb = b.createdAt?.toMillis?.() || 0;
+          return tb - ta;
+        });
+      }
       onData(list);
     },
     (error) => {

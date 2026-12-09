@@ -28,6 +28,8 @@ import { ProductImageBox } from './ProductImageBox';
 interface ProductDetailViewProps {
   product: Product;
   resolvedMediaUrl?: string;
+  costPriceKwd?: number;
+  isOwner?: boolean;
   alternatives: Product[];
   mediaMap: Record<string, string>;
   nowMs: number;
@@ -37,12 +39,15 @@ interface ProductDetailViewProps {
   onAddToBasket: (product: Product, quantity: number) => void;
   onSelectProduct: (product: Product) => void;
   onToggleFavorite: (product: Product) => void;
+  onQuickPhoto?: (product: Product, file: File) => void | Promise<void>;
   onEdit?: (product: Product) => void;
 }
 
 export function ProductDetailView({
   product,
   resolvedMediaUrl,
+  costPriceKwd,
+  isOwner = false,
   alternatives,
   mediaMap,
   nowMs,
@@ -52,6 +57,7 @@ export function ProductDetailView({
   onAddToBasket,
   onSelectProduct,
   onToggleFavorite,
+  onQuickPhoto,
   onEdit,
 }: ProductDetailViewProps) {
   const [qty, setQty] = useState(1);
@@ -122,6 +128,12 @@ export function ProductDetailView({
               nameAr={product.nameAr}
               nameEn={product.nameEn}
               category={product.category}
+              dosageForm={product.dosageForm}
+              onQuickPhoto={
+                canEdit && onQuickPhoto
+                  ? (file) => onQuickPhoto(product, file)
+                  : undefined
+              }
               className="w-full h-64 sm:h-72 rounded-xl"
             />
           </div>
@@ -245,6 +257,12 @@ export function ProductDetailView({
                     {formatKwd(discount.effectivePrice)}
                   </span>
                 )}
+                {isOwner && typeof costPriceKwd === 'number' && (
+                  <p className="text-xs font-bold text-amber-700 dark:text-amber-300 font-mono-num mt-1">
+                    سعر الشركة / التكلفة (للمدير العام): {formatKwd(costPriceKwd)} · هامش:{' '}
+                    {formatKwd(Math.max(0, discount.effectivePrice - costPriceKwd))}
+                  </p>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
@@ -330,6 +348,7 @@ export function ProductDetailView({
                       nameAr={alt.nameAr}
                       nameEn={alt.nameEn}
                       category={alt.category}
+                      dosageForm={alt.dosageForm}
                       className="w-12 h-12 shrink-0"
                     />
                     <div className="min-w-0">

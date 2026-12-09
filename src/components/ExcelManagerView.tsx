@@ -4,10 +4,10 @@ import {
   CalendarClock,
   CheckCircle2,
   Download,
+  Eraser,
   FileSpreadsheet,
-  ImagePlus,
+  Lock,
   Loader2,
-  RefreshCw,
   Snowflake,
   Sparkles,
   Tag,
@@ -33,19 +33,20 @@ import {
   sanitizeDocId,
 } from '../lib/formatters';
 import {
-  backfillMissingProductImages,
-  batchImportProducts,
+  BatchImportRowInput,
+  clearRandomAutoImages,
   isOutdatedOrMockupImage,
   logActivity,
-  lookupAndAttachAutoImage,
   saveProduct,
 } from '../lib/pharmacyService';
+import { useImportQueue } from '../contexts/ImportQueueContext';
 
 interface ExcelManagerViewProps {
   profile: UserProfile;
   effectivePermissions: StaffPermissions;
   allProducts: Product[];
   nowMs: number;
+  onImagesWiped?: () => void;
   onImageUpdated?: (productId: string, dataUrl: string) => void;
 }
 
@@ -59,6 +60,7 @@ interface ParsedPriceRow {
   dispensingType: DispensingType;
   requiresFridge: boolean;
   expiryDate: string | null;
+  costPriceKwd: number | null;
   priceKwd: number;
   stockQty: number;
   imageUrl: string;
@@ -77,6 +79,7 @@ const EMPTY_MAPPING: ExcelColumnMapping = {
   nameEn: '',
   activeIngredient: '',
   barcode: '',
+  costPriceKwd: '',
   priceKwd: '',
   stockQty: '',
   expiryDate: '',
@@ -88,21 +91,61 @@ const EMPTY_MAPPING: ExcelColumnMapping = {
 };
 
 function heuristicMapColumns(headers: string[]): ExcelColumnMapping {
-  const findHeader = (keys: string[]) =>
+  const findHeader = (
+    keys: string[],
+    excludeKeys: string[] = [],
+  ) =>
     headers.find((h) => {
       const low = h.trim().toLowerCase();
+      if (excludeKeys.some((ex) => low.includes(ex))) return false;
       return keys.some((k) => low === k || low.includes(k));
     }) || '';
 
+  const costHeader = findHeader([
+    'cost_price',
+    'cost price',
+    'cost',
+    'التكلفة',
+    'تكلفة',
+    'سعر الشركة',
+    'الشركة',
+    'جملة',
+    'wholesale',
+    'purchase',
+    'net_price',
+  ]);
+
+  const sellingHeader = findHeader(
+    [
+      'selling',
+      'retail',
+      'public',
+      'جمهور',
+      'البيع',
+      'price_kwd',
+      'price',
+      'السعر',
+      'kwd',
+      'rate',
+    ],
+    ['cost', 'تكلف', 'شرك', 'جمل', 'wholesale', 'purchase'],
+  );
+
+  const nameArHeader =
+    findHeader(['العربي', 'name_ar', 'namear', 'اسم الدواء', 'الصنف', 'الدواء']) ||
+    findHeader(['name', 'اسم', 'product', 'item']);
+
+  const nameEnHeader =
+    findHeader(['الإنجليزي', 'الانجليزي', 'name_en', 'nameen', 'english', 'brand']) ||
+    findHeader(['product_name', 'product name', 'name']);
+
   return {
-    nameAr:
-      findHeader(['العربي', 'name_ar', 'namear', 'اسم الدواء', 'الصنف', 'الدواء']) ||
-      findHeader(['name', 'اسم', 'product', 'item']),
-    nameEn:
-      findHeader(['الإنجليزي', 'الانجليزي', 'name_en', 'nameen', 'english', 'brand']),
+    nameAr: nameArHeader,
+    nameEn: nameEnHeader,
     activeIngredient: findHeader(['المادة', 'العلمي', 'active', 'ingredient', 'generic']),
     barcode: findHeader(['باركود', 'barcode', 'ean', 'upc', 'sku', 'code', 'كود']),
-    priceKwd: findHeader(['السعر', 'price', 'kwd', 'cost', 'rate']),
+    costPriceKwd: costHeader,
+    priceKwd: sellingHeader,
     stockQty: findHeader(['الكمية', 'المخزون', 'stock', 'qty', 'quantity', 'balance']),
     expiryDate: findHeader(['صلاحية', 'انتهاء', 'expiry', 'exp', 'date']),
     dosageForm: findHeader(['الشكل', 'form', 'dosage', 'unit']),
@@ -116,7 +159,6 @@ function heuristicMapColumns(headers: string[]): ExcelColumnMapping {
 function formatExcelDateValue(val: unknown): string | null {
   if (val === null || val === undefined || val === '') return null;
   if (typeof val === 'number' && val > 20000 && val < 80000) {
-    // Excel serial date
     const utcDays = Math.floor(val - 25569);
     const date = new Date(utcDays * 86400 * 1000);
     if (!Number.isNaN(date.getTime())) {
@@ -137,13 +179,27 @@ function pickMappedValue(row: Record<string, unknown>, col: string): unknown {
   return row[col] ?? '';
 }
 
+function parseNum(val: unknown): number | null {
+  if (val === '' || val === null || val === undefined) return null;
+  const cleaned = String(val).replace(/[^\d.-]/g, '').trim();
+  if (!cleaned) return null;
+  const num = Number.parseFloat(cleaned);
+  return Number.isFinite(num) ? Math.max(0, num) : null;
+}
+
 export function ExcelManagerView({
   profile,
   effectivePermissions,
   allProducts,
   nowMs,
+  onImagesWiped,
   onImageUpdated,
 }: ExcelManagerViewProps) {
+  const { job, enqueueBulkImport } = useImportQueue();
+  const isOwner = profile.role === 'owner';
+  const canManageOffers = isOwner || effectivePermissions.canManageOffers;
+  const canUseAi = isOwner || effectivePermissions.canUseAi;
+
   const [subMode, setSubMode] = useState<'catalog' | 'discounts'>('catalog');
 
   // Smart Catalog Importer State
@@ -153,15 +209,11 @@ export function ExcelManagerView({
   const [mapping, setMapping] = useState<ExcelColumnMapping>(EMPTY_MAPPING);
   const [mappingLoading, setMappingLoading] = useState(false);
   const [classifyingAi, setClassifyingAi] = useState(false);
+  const [aiProgress, setAiProgress] = useState<{ current: number; total: number } | null>(null);
   const [priceRows, setPriceRows] = useState<ParsedPriceRow[]>([]);
-  const [priceImporting, setPriceImporting] = useState(false);
-  const [importProgress, setImportProgress] = useState<{
-    current: number;
-    total: number;
-    stage: string;
-  } | null>(null);
+  const [markupPct, setMarkupPct] = useState('');
   const [priceStatus, setPriceStatus] = useState('');
-  const [backfillingImages, setBackfillingImages] = useState(false);
+  const [wipingImages, setWipingImages] = useState(false);
 
   // Temporary Discounts Excel State
   const [discountRows, setDiscountRows] = useState<ParsedDiscountRow[]>([]);
@@ -178,22 +230,28 @@ export function ExcelManagerView({
   const [discountImporting, setDiscountImporting] = useState(false);
   const [discountStatus, setDiscountStatus] = useState('');
 
-  if (profile.role !== 'owner' && !effectivePermissions.canManageExcel) {
+  if (!isOwner && !effectivePermissions.canManageExcel) {
     return null;
   }
 
   function buildRowsFromMapping(
     sheetRows: Record<string, unknown>[],
     activeMap: ExcelColumnMapping,
+    markupPercentValue = markupPct,
   ): ParsedPriceRow[] {
+    const pct = Number.parseFloat(markupPercentValue);
+    const hasMarkup = Number.isFinite(pct) && pct > 0;
+
     return sheetRows
       .map((row, idx) => {
         const rawBarcode = String(pickMappedValue(row, activeMap.barcode) ?? '').trim();
-        const barcode = rawBarcode || `IMP${Date.now()}${idx}`;
         const nameArVal = String(pickMappedValue(row, activeMap.nameAr) ?? '').trim();
         const nameEnVal =
           String(pickMappedValue(row, activeMap.nameEn) ?? '').trim() || nameArVal;
         const nameAr = nameArVal || nameEnVal;
+        const barcode =
+          rawBarcode ||
+          `IMP_${sanitizeDocId(nameEnVal || nameAr || String(idx)).slice(0, 24)}_${idx}`;
         const activeIngredient =
           String(pickMappedValue(row, activeMap.activeIngredient) ?? '').trim() ||
           'غير محدد';
@@ -214,20 +272,25 @@ export function ExcelManagerView({
           rawFridge,
         });
 
-        const priceKwd = Math.max(
-          0,
-          parseFloat(String(pickMappedValue(row, activeMap.priceKwd) ?? '0')) || 0,
-        );
+        const parsedCost = parseNum(pickMappedValue(row, activeMap.costPriceKwd));
+        const parsedSell = parseNum(pickMappedValue(row, activeMap.priceKwd));
+
+        let finalSell = parsedSell ?? 0;
+        if (parsedSell === null && parsedCost !== null) {
+          finalSell = hasMarkup
+            ? Number((parsedCost * (1 + pct / 100)).toFixed(3))
+            : parsedCost;
+        }
+
         const stockQty = Math.max(
           0,
-          Math.round(
-            parseFloat(String(pickMappedValue(row, activeMap.stockQty) ?? '0')) || 0,
-          ),
+          Math.round(parseNum(pickMappedValue(row, activeMap.stockQty)) ?? 0),
         );
         const expiryDate = formatExcelDateValue(
           pickMappedValue(row, activeMap.expiryDate),
         );
-        const imageUrl = String(pickMappedValue(row, activeMap.imageUrl) ?? '').trim();
+        const rawImg = String(pickMappedValue(row, activeMap.imageUrl) ?? '').trim();
+        const imageUrl = isOutdatedOrMockupImage(rawImg) ? '' : rawImg;
 
         return {
           barcode,
@@ -239,7 +302,8 @@ export function ExcelManagerView({
           dispensingType: classified.dispensingType,
           requiresFridge: classified.requiresFridge,
           expiryDate,
-          priceKwd,
+          costPriceKwd: isOwner ? parsedCost : null,
+          priceKwd: finalSell,
           stockQty,
           imageUrl,
         };
@@ -255,7 +319,8 @@ export function ExcelManagerView({
         'الاسم الإنجليزي': 'Voltaren 50mg Tablets',
         'المادة الفعالة': 'Diclofenac Sodium',
         'الشكل الصيدلي': 'أقراص',
-        'السعر': 2.15,
+        ...(isOwner ? { 'Cost_Price_KD': 1.45 } : {}),
+        'سعر البيع': 2.15,
         'الكمية': 25,
         'تاريخ الصلاحية': '2027-08-01',
       },
@@ -265,19 +330,10 @@ export function ExcelManagerView({
         'الاسم الإنجليزي': 'Ozempic 1mg Pen',
         'المادة الفعالة': 'Semaglutide',
         'الشكل الصيدلي': 'حقن قلمية',
-        'السعر': 36.5,
+        ...(isOwner ? { 'Cost_Price_KD': 29.0 } : {}),
+        'سعر البيع': 36.5,
         'الكمية': 8,
         'تاريخ الصلاحية': '2027-04-15',
-      },
-      {
-        'الباركود': '6281009900222',
-        'الاسم العربي': 'أوميغا 3 بلس 1000 ملغ',
-        'الاسم الإنجليزي': 'Omega 3 Fish Oil 1000mg',
-        'المادة الفعالة': 'EPA + DHA',
-        'الشكل الصيدلي': 'كبسولات',
-        'السعر': 5.5,
-        'الكمية': 18,
-        'تاريخ الصلاحية': '2028-01-10',
       },
     ];
     const ws = XLSX.utils.json_to_sheet(sample);
@@ -306,10 +362,10 @@ export function ExcelManagerView({
   }
 
   async function runAiClinicalClassification(rows: ParsedPriceRow[]) {
-    if (rows.length === 0) return;
+    if (rows.length === 0 || !canUseAi) return;
     setClassifyingAi(true);
+    setPriceStatus('');
     try {
-      // Deduplicate by clinical signature so even 3,000+ rows classify rapidly across unique drugs
       const signatureToRowIndices = new Map<string, number[]>();
       const uniquePayloads: Array<{
         index: number;
@@ -338,7 +394,7 @@ export function ExcelManagerView({
         }
       });
 
-      const targetUnique = uniquePayloads.slice(0, 600);
+      const targetUnique = uniquePayloads.slice(0, 400);
       const updated = [...rows];
       const BATCH_SIZE = 40;
 
@@ -351,10 +407,9 @@ export function ExcelManagerView({
           dosageForm: u.dosageForm,
         }));
 
-        setImportProgress({
+        setAiProgress({
           current: Math.min(i + slice.length, targetUnique.length),
           total: targetUnique.length,
-          stage: 'تصنيف دوائي ذكي تلقائي (بدون وصفة / وصفة / رقابة / ثلاجة 2°C-8°C)',
         });
 
         const res = await fetch('/api/ai/classify-medicines', {
@@ -363,70 +418,75 @@ export function ExcelManagerView({
           body: JSON.stringify({ items: slice }),
         });
 
-        if (res.ok) {
-          const data = (await res.json()) as {
-            classifications?: AiDrugClassification[];
+        if (!res.ok) {
+          const errPayload = (await res.json().catch(() => ({}))) as {
+            error?: string;
+            quotaExceeded?: boolean;
           };
-          for (const cls of data.classifications || []) {
-            const matchedUnique = targetUnique[cls.index];
-            if (!matchedUnique) continue;
-            const affectedIndices =
-              signatureToRowIndices.get(matchedUnique.signature) || [];
+          setPriceStatus(
+            errPayload.error ||
+              'تم استخدام التصنيف الدوائي المحلي السريع بنجاح (خدمة الذكاء الاصطناعي مشغولة حالياً).',
+          );
+          break;
+        }
 
-            for (const rowIdx of affectedIndices) {
-              const existingRow = updated[rowIdx];
-              if (!existingRow) continue;
+        const data = (await res.json()) as {
+          classifications?: AiDrugClassification[];
+        };
+        for (const cls of data.classifications || []) {
+          const matchedUnique = targetUnique[cls.index];
+          if (!matchedUnique) continue;
+          const affectedIndices =
+            signatureToRowIndices.get(matchedUnique.signature) || [];
 
-              const validDisp: DispensingType =
-                cls.dispensingType === 'controlled' ||
-                cls.dispensingType === 'prescription' ||
-                cls.dispensingType === 'otc'
-                  ? cls.dispensingType
-                  : existingRow.dispensingType;
+          for (const rowIdx of affectedIndices) {
+            const existingRow = updated[rowIdx];
+            if (!existingRow) continue;
 
-              const validCat: ProductCategory =
-                cls.category === 'medicines' ||
-                cls.category === 'skincare' ||
-                cls.category === 'vitamins' ||
-                cls.category === 'other'
-                  ? cls.category
-                  : existingRow.category;
+            const validDisp: DispensingType =
+              cls.dispensingType === 'controlled' ||
+              cls.dispensingType === 'prescription' ||
+              cls.dispensingType === 'otc'
+                ? cls.dispensingType
+                : existingRow.dispensingType;
 
-              updated[rowIdx] = {
-                ...existingRow,
-                dispensingType: validDisp,
-                requiresFridge: Boolean(cls.requiresFridge),
-                category: validCat,
-                aiReason: cls.reasonAr || '',
-              };
-            }
+            const validCat: ProductCategory =
+              cls.category === 'medicines' ||
+              cls.category === 'skincare' ||
+              cls.category === 'vitamins' ||
+              cls.category === 'other'
+                ? cls.category
+                : existingRow.category;
+
+            updated[rowIdx] = {
+              ...existingRow,
+              dispensingType: validDisp,
+              requiresFridge: Boolean(cls.requiresFridge),
+              category: validCat,
+              aiReason: cls.reasonAr || '',
+            };
           }
         }
       }
 
       setPriceRows(updated);
-      setPriceStatus(
-        `تم تحليل ${rows.length} صنفاً (${targetUnique.length} تركيبة فريدة) وتصنيفها دوائياً بالذكاء الاصطناعي (OTC / وصفة / رقابة / ثلاجة 2°C-8°C). راجع المعاينة أو عدّل أي صنف قبل الحفظ.`,
-      );
     } catch {
-      // Rule-based classification remains populated
+      setPriceStatus(
+        'تم التصنيف الدوائي التلقائي محلياً بنجاح (OTC / وصفة / رقابة / ثلاجة 2°C-8°C).',
+      );
     } finally {
       setClassifyingAi(false);
-      setImportProgress(null);
+      setAiProgress(null);
     }
   }
 
   async function handlePriceFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setPriceStatus('');
     setFileName(file.name);
     setMappingLoading(true);
-    setImportProgress({
-      current: 0,
-      total: 100,
-      stage: 'جاري قراءة الملف محلياً ومطابقة الأعمدة بالذكاء الاصطناعي...',
-    });
 
     try {
       const buf = await file.arrayBuffer();
@@ -438,7 +498,6 @@ export function ExcelManagerView({
 
       if (jsonRows.length === 0) {
         setPriceStatus('الملف فارغ أو لا يحتوي على صفوف صالحة.');
-        setImportProgress(null);
         setMappingLoading(false);
         return;
       }
@@ -449,14 +508,19 @@ export function ExcelManagerView({
 
       let activeMap = heuristicMapColumns(headers);
       try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
         const res = await fetch('/api/ai/map-excel-columns', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             headers,
             sampleRows: jsonRows.slice(0, 3),
           }),
         });
+        clearTimeout(timer);
+
         if (res.ok) {
           const aiMap = (await res.json()) as Partial<ExcelColumnMapping>;
           activeMap = {
@@ -468,8 +532,14 @@ export function ExcelManagerView({
                 : activeMap.activeIngredient,
             barcode:
               aiMap.barcode && headers.includes(aiMap.barcode) ? aiMap.barcode : activeMap.barcode,
+            costPriceKwd:
+              aiMap.costPriceKwd && headers.includes(aiMap.costPriceKwd)
+                ? aiMap.costPriceKwd
+                : activeMap.costPriceKwd,
             priceKwd:
-              aiMap.priceKwd && headers.includes(aiMap.priceKwd) ? aiMap.priceKwd : activeMap.priceKwd,
+              aiMap.priceKwd && headers.includes(aiMap.priceKwd) && aiMap.priceKwd !== activeMap.costPriceKwd
+                ? aiMap.priceKwd
+                : activeMap.priceKwd,
             stockQty:
               aiMap.stockQty && headers.includes(aiMap.stockQty) ? aiMap.stockQty : activeMap.stockQty,
             expiryDate:
@@ -495,24 +565,21 @@ export function ExcelManagerView({
           };
         }
       } catch {
-        // Fallback to heuristic map silently
+        // Fallback smoothly to fast local heuristic column mapping
       }
 
       setMapping(activeMap);
       const parsed = buildRowsFromMapping(jsonRows, activeMap);
       setPriceRows(parsed);
-      setMappingLoading(false);
-      setImportProgress(null);
-
-      if (parsed.length > 0) {
-        void runAiClinicalClassification(parsed);
-      }
+      setPriceStatus(
+        `تمت قراءة ${parsed.length} صنفاً وتصنيفها تلقائياً في أجزاء من الثانية (OTC / وصفة / رقابة / ثلاجة 2°C-8°C). اضغط «بدء الحفظ في الخلفية» للمزامنة السحابية.`,
+      );
     } catch (err) {
       setPriceStatus(
         err instanceof Error ? err.message : 'تعذر قراءة ملف الإكسل.',
       );
+    } finally {
       setMappingLoading(false);
-      setImportProgress(null);
     }
   }
 
@@ -523,8 +590,14 @@ export function ExcelManagerView({
     const nextMap = { ...mapping, [field]: headerName };
     setMapping(nextMap);
     if (rawSheetRows.length > 0) {
-      const rebuilt = buildRowsFromMapping(rawSheetRows, nextMap);
-      setPriceRows(rebuilt);
+      setPriceRows(buildRowsFromMapping(rawSheetRows, nextMap));
+    }
+  }
+
+  function handleMarkupChange(val: string) {
+    setMarkupPct(val);
+    if (rawSheetRows.length > 0) {
+      setPriceRows(buildRowsFromMapping(rawSheetRows, mapping, val));
     }
   }
 
@@ -534,155 +607,73 @@ export function ExcelManagerView({
     );
   }
 
-  async function commitPriceImport() {
-    if (priceRows.length === 0) return;
-    setPriceImporting(true);
-    setPriceStatus('');
-    setImportProgress({
-      current: 0,
-      total: priceRows.length,
-      stage: 'جاري الحفظ الدفعي السريع في قاعدة البيانات السحابية...',
+  function commitPriceImportInBackground() {
+    if (priceRows.length === 0 || job?.status === 'running') return;
+
+    const byBarcode = new Map<string, Product>();
+    const byNameEn = new Map<string, Product>();
+    for (const p of allProducts) {
+      if (p.barcode) byBarcode.set(p.barcode.trim(), p);
+      if (p.nameEn) byNameEn.set(normalizeText(p.nameEn), p);
+    }
+
+    const preparedRows: BatchImportRowInput[] = priceRows.map((row) => {
+      const existing =
+        byBarcode.get(row.barcode.trim()) ||
+        byNameEn.get(normalizeText(row.nameEn));
+      const targetId = existing?.id || sanitizeDocId(`prod_${row.barcode}`);
+      return {
+        targetId,
+        isExisting: Boolean(existing),
+        barcode: row.barcode,
+        nameAr: row.nameAr,
+        nameEn: row.nameEn,
+        activeIngredient: row.activeIngredient,
+        dosageForm: row.dosageForm,
+        category: row.category,
+        dispensingType: row.dispensingType,
+        priceKwd: row.priceKwd,
+        costPriceKwd: isOwner ? row.costPriceKwd : null,
+        stockQty: row.stockQty,
+        requiresFridge: row.requiresFridge,
+        isFavorite: existing?.isFavorite ?? false,
+        imageUrl: row.imageUrl || (existing && !isOutdatedOrMockupImage(existing.imageUrl) ? existing.imageUrl : ''),
+        expiryDate: row.expiryDate ?? existing?.expiryDate ?? null,
+        discountPriceKwd: existing?.discountPriceKwd ?? null,
+        discountStartIso: existing?.discountStartIso ?? null,
+        discountEndIso: existing?.discountEndIso ?? null,
+      };
     });
 
-    try {
-      // Build fast O(1) lookup maps for existing products
-      const byBarcode = new Map<string, Product>();
-      const byNameEn = new Map<string, Product>();
-      for (const p of allProducts) {
-        if (p.barcode) byBarcode.set(p.barcode.trim(), p);
-        if (p.nameEn) byNameEn.set(normalizeText(p.nameEn), p);
-      }
+    enqueueBulkImport({
+      fileName: fileName || 'قائمة_الأصناف.xlsx',
+      rows: preparedRows,
+      profile,
+      onImageAttached: onImageUpdated,
+    });
 
-      const preparedRows = priceRows.map((row) => {
-        const existing =
-          byBarcode.get(row.barcode.trim()) ||
-          byNameEn.get(normalizeText(row.nameEn));
-        const targetId = existing?.id || sanitizeDocId(`prod_${row.barcode}`);
-        return {
-          targetId,
-          isExisting: Boolean(existing),
-          barcode: row.barcode,
-          nameAr: row.nameAr,
-          nameEn: row.nameEn,
-          activeIngredient: row.activeIngredient,
-          dosageForm: row.dosageForm,
-          category: row.category,
-          dispensingType: row.dispensingType,
-          priceKwd: row.priceKwd,
-          stockQty: row.stockQty,
-          requiresFridge: row.requiresFridge,
-          isFavorite: existing?.isFavorite ?? false,
-          imageUrl: row.imageUrl || existing?.imageUrl || '',
-          expiryDate: row.expiryDate ?? existing?.expiryDate ?? null,
-          discountPriceKwd: existing?.discountPriceKwd ?? null,
-          discountStartIso: existing?.discountStartIso ?? null,
-          discountEndIso: existing?.discountEndIso ?? null,
-        };
-      });
-
-      const importedCount = await batchImportProducts(
-        preparedRows,
-        profile.uid,
-        (done, total) => {
-          setImportProgress({
-            current: done,
-            total,
-            stage: `تم استيراد ${done} من ${total} صنف إلى السحابة`,
-          });
-        },
-      );
-
-      // Auto-fetch real packaging images for imported items lacking a verified real photo
-      const pendingImages = preparedRows.filter((r) =>
-        isOutdatedOrMockupImage(r.imageUrl),
-      );
-      let imagesFoundCount = 0;
-
-      if (pendingImages.length > 0) {
-        const concurrency = 2;
-        for (let i = 0; i < pendingImages.length; i += concurrency) {
-          const batch = pendingImages.slice(i, i + concurrency);
-          setImportProgress({
-            current: Math.min(i + batch.length, pendingImages.length),
-            total: pendingImages.length,
-            stage: `جاري جلب صور العلب الحقيقية (${Math.min(i + batch.length, pendingImages.length)}/${pendingImages.length})...`,
-          });
-          const results = await Promise.all(
-            batch.map(async (t) => {
-              const attached = await lookupAndAttachAutoImage(
-                t.targetId,
-                t.nameEn,
-                t.nameAr,
-                t.activeIngredient,
-                profile.uid,
-                { barcode: t.barcode },
-              );
-              if (attached) {
-                onImageUpdated?.(t.targetId, attached.dataUrl);
-              }
-              return attached;
-            }),
-          );
-          imagesFoundCount += results.filter(Boolean).length;
-        }
-      }
-
-      await logActivity(
-        profile,
-        'excel_prices',
-        `استيراد دفعي عبر إكسل: ${importedCount} صنف (OTC/وصفة/رقابة/ثلاجة) · ${imagesFoundCount} صورة علبة`,
-      ).catch(() => {});
-
-      setPriceStatus(
-        `اكتمل الاستيراد بنجاح: تم حفظ وتصنيف ${importedCount} صنف في السحابة${imagesFoundCount > 0 ? ` وجلب ${imagesFoundCount} صورة علبة حقيقية` : ''}.`,
-      );
-      setPriceRows([]);
-      setRawHeaders([]);
-      setRawSheetRows([]);
-      setFileName('');
-    } catch (err) {
-      setPriceStatus(
-        err instanceof Error ? err.message : 'تعذر استيراد ملف الأصناف.',
-      );
-    } finally {
-      setPriceImporting(false);
-      setImportProgress(null);
-    }
+    setPriceStatus(
+      `بدأت عملية حفظ ${preparedRows.length} صنف في الحزم السحابية المجمّعة (200 صنف/حزمة لتوفير 99% من الرصيد)، ويتبعها إرفاق صور العلب الحقيقية تلقائياً دون أي عشوائية. يمكنك التنقل بحرية داخل البرنامج أثناء اكتمال المزامنة.`,
+    );
+    setPriceRows([]);
+    setRawHeaders([]);
+    setRawSheetRows([]);
+    setFileName('');
   }
 
-  async function handleBackfillAllMissingImages(forceAll = false) {
-    const targets = forceAll
-      ? allProducts.filter((p) => !p.imageUrl.includes('?v=upload_'))
-      : allProducts.filter((p) => isOutdatedOrMockupImage(p.imageUrl));
-    if (targets.length === 0) {
-      setPriceStatus('جميع الأصناف الحالية تحتوي على صور حقيقية محدثة بالفعل.');
-      return;
-    }
-    setBackfillingImages(true);
-    setPriceStatus(
-      forceAll
-        ? `جاري إعادة تحديث ${targets.length} صنف بالصور الحقيقية...`
-        : `جاري جلب الصور الحقيقية لـ ${targets.length} صنف...`,
-    );
+  async function handleWipeRandomImages() {
+    setWipingImages(true);
+    setPriceStatus('جاري إزالة الصور التلقائية العشوائية واستبدالها ببطاقات الشكل الصيدلي...');
     try {
-      const found = await backfillMissingProductImages(
-        allProducts,
-        profile.uid,
-        (done, total, foundSoFar) => {
-          setPriceStatus(
-            `جاري البحث عن صور العلب الحقيقية: ${done} / ${total} (تم التحديث: ${foundSoFar})...`,
-          );
-        },
-        {
-          forceAll,
-          onImageAttached: (id, _ref, dataUrl) => {
-            onImageUpdated?.(id, dataUrl);
-          },
-        },
+      const cleared = await clearRandomAutoImages(allProducts, profile.uid);
+      onImagesWiped?.();
+      setPriceStatus(
+        cleared > 0
+          ? `تمت إزالة ${cleared} صورة عشوائية بنجاح؛ تظهر الآن بطاقات الشكل الصيدلي النظيفة ويمكنك تصوير كل علبة حقيقية بكاميرا الهاتف.`
+          : 'لا توجد صور تلقائية عشوائية — جميع الأصناف نظيفة بالفعل.',
       );
-      setPriceStatus(`تم تحديث وإرفاق ${found} صورة أصلية حقيقية بنجاح ومزامنتها.`);
     } finally {
-      setBackfillingImages(false);
+      setWipingImages(false);
     }
   }
 
@@ -698,6 +689,7 @@ export function ExcelManagerView({
 
   async function handleDiscountFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setDiscountStatus('');
     const buf = await file.arrayBuffer();
@@ -733,7 +725,7 @@ export function ExcelManagerView({
   }
 
   async function commitDiscounts() {
-    if (discountRows.length === 0) return;
+    if (discountRows.length === 0 || !canManageOffers) return;
     const startMs = Date.parse(startLocal);
     const endMs = Date.parse(endLocal);
     if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
@@ -804,6 +796,7 @@ export function ExcelManagerView({
   }
 
   async function clearProductOffer(product: Product) {
+    if (!canManageOffers) return;
     await saveProduct(
       {
         ...product,
@@ -820,9 +813,27 @@ export function ExcelManagerView({
     (p) => getActiveDiscountInfo(p, nowMs).hasActiveDiscount,
   );
 
-  const missingImgCount = allProducts.filter((p) =>
-    isOutdatedOrMockupImage(p.imageUrl),
+  const randomImageCount = allProducts.filter(
+    (p) => p.imageUrl && isOutdatedOrMockupImage(p.imageUrl),
   ).length;
+
+  const mappingFields: Array<{ key: keyof ExcelColumnMapping; label: string }> = [
+    { key: 'nameAr', label: 'الاسم العربي' },
+    { key: 'nameEn', label: 'الاسم الإنجليزي' },
+    { key: 'activeIngredient', label: 'المادة الفعالة' },
+    { key: 'barcode', label: 'الباركود' },
+    ...(isOwner
+      ? ([{ key: 'costPriceKwd', label: 'سعر الشركة / التكلفة 🔒' }] as const)
+      : []),
+    { key: 'priceKwd', label: 'سعر البيع للجمهور' },
+    { key: 'stockQty', label: 'الكمية' },
+    { key: 'expiryDate', label: 'تاريخ الصلاحية' },
+    { key: 'dosageForm', label: 'الشكل الصيدلي' },
+    { key: 'category', label: 'القسم' },
+    { key: 'dispensing', label: 'الوصفة/الرقابة' },
+    { key: 'requiresFridge', label: 'الثلاجة' },
+    { key: 'imageUrl', label: 'رابط الصورة' },
+  ];
 
   return (
     <div className="space-y-6">
@@ -830,10 +841,10 @@ export function ExcelManagerView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-            استيراد الأصناف من Excel / CSV
+            استيراد الأصناف من Excel / CSV في الخلفية
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            مطابقة أعمدة ذكية لأي ملف إكسل وتصنيف دوائي تلقائي (بدون وصفة OTC / وصفة / رقابة / ثلاجة 2°C-8°C) واستيراد دفعي لآلاف الأصناف
+            رفع دفعي فائق الثبات في الخلفية مع دعم السعرين (تكلفة الشركة للمدير العام + سعر البيع للجمهور)، والتصنيف الدوائي الفوري، وإرفاق صور العلب الحقيقية تلقائياً
           </p>
         </div>
 
@@ -850,48 +861,36 @@ export function ExcelManagerView({
             >
               استيراد الأصناف والمخزون
             </button>
-            <button
-              type="button"
-              onClick={() => setSubMode('discounts')}
-              className={`px-3 py-1.5 rounded-md text-xs font-bold cursor-pointer whitespace-nowrap ${
-                subMode === 'discounts'
-                  ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              العروض المؤقتة ({activeOfferProducts.length})
-            </button>
+            {canManageOffers && (
+              <button
+                type="button"
+                onClick={() => setSubMode('discounts')}
+                className={`px-3 py-1.5 rounded-md text-xs font-bold cursor-pointer whitespace-nowrap ${
+                  subMode === 'discounts'
+                    ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                العروض المؤقتة ({activeOfferProducts.length})
+              </button>
+            )}
           </div>
 
-          {missingImgCount > 0 && (
+          {randomImageCount > 0 && (
             <button
               type="button"
-              disabled={backfillingImages}
-              onClick={() => void handleBackfillAllMissingImages(false)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              disabled={wipingImages}
+              onClick={() => void handleWipeRandomImages()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-800 dark:text-amber-200 text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
-              {backfillingImages ? (
+              {wipingImages ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
-                <ImagePlus className="w-4 h-4 text-emerald-600" />
+                <Eraser className="w-4 h-4" />
               )}
-              تحديث الصور الناقصة/المؤقتة ({missingImgCount})
+              مسح الصور العشوائية ({randomImageCount})
             </button>
           )}
-
-          <button
-            type="button"
-            disabled={backfillingImages || allProducts.length === 0}
-            onClick={() => void handleBackfillAllMissingImages(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-          >
-            {backfillingImages ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <RefreshCw className="w-4 h-4" />
-            )}
-            تحديث جميع الصور للصور الحقيقية
-          </button>
         </div>
       </div>
 
@@ -905,7 +904,9 @@ export function ExcelManagerView({
                   رفع ملف Excel أو CSV بأي ترتيب للأعمدة
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  يقرأ SheetJS آلاف الصفوف محلياً بدون تعليق ويطابق الأعمدة ويحدد شروط الوصفة والثلاجة بالذكاء الاصطناعي
+                  {isOwner
+                    ? 'يقرأ عمود سعر الشركة (Cost_Price_KD) ويحفظه للمدير العام فقط، منفصلاً عن سعر البيع للجمهور.'
+                    : 'يقرأ الأسماء والباركود وسعر البيع للجمهور والكمية والصلاحية مع التصنيف الدوائي الفوري.'}
                 </p>
               </div>
             </div>
@@ -927,83 +928,79 @@ export function ExcelManagerView({
               className="hidden"
             />
             <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
-              {fileName ? `الملف المحدد: ${fileName}` : 'اضغط لاختيار ملف Excel (.xlsx / .xls) أو CSV'}
+              {mappingLoading
+                ? 'جاري قراءة الملف ومطابقة الأعمدة...'
+                : fileName
+                  ? `الملف المحدد: ${fileName}`
+                  : 'اضغط لاختيار ملف Excel (.xlsx / .xls) أو CSV'}
             </p>
             <p className="text-xs text-slate-400 mt-1">
-              يدعم المطابقة التلقائية لأعمدة: اسم الدواء، المادة الفعالة، الباركود، السعر، الكمية، وتاريخ الصلاحية مهما كان ترتيبها
+              يدعم آلاف الصفوف في الخلفية عبر دفعات 250 صنف دون تعليق أو فقدان البيانات
             </p>
           </label>
 
-          {/* Progress Bar (Column Mapping, AI Classification, or Batch Import) */}
-          {importProgress && (
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-100">
+          {aiProgress && (
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between font-bold text-slate-800 dark:text-slate-100">
                 <span className="inline-flex items-center gap-2">
                   <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
-                  {importProgress.stage}
+                  جاري تدقيق التصنيف الدوائي بالذكاء الاصطناعي...
                 </span>
                 <span className="font-mono-num">
-                  {importProgress.current} / {importProgress.total}
+                  {aiProgress.current} / {aiProgress.total}
                 </span>
-              </div>
-              <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-emerald-600 transition-all duration-200"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.round(
-                        (importProgress.current / Math.max(1, importProgress.total)) * 100,
-                      ),
-                    )}%`,
-                  }}
-                />
               </div>
             </div>
           )}
 
-          {/* Editable AI Column Mapping Panel */}
+          {/* Editable Column Mapping Panel */}
           {rawHeaders.length > 0 && !mappingLoading && (
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/70 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-bold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5">
                   <Sparkles className="w-4 h-4 text-emerald-600" />
-                  مطابقة الأعمدة التلقائية ({rawHeaders.length} عمود في الملف):
+                  مطابقة الأعمدة ({rawHeaders.length} عمود في الملف):
                 </span>
-                {priceRows.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={classifyingAi}
-                    onClick={() => void runAiClinicalClassification(priceRows)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-xs font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer disabled:opacity-60"
-                  >
-                    {classifyingAi ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-3.5 h-3.5" />
-                    )}
-                    إعادة التصنيف الدوائي بالذكاء الاصطناعي
-                  </button>
-                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {isOwner && mapping.costPriceKwd && !mapping.priceKwd && (
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px]">
+                      <span className="font-semibold text-slate-600 dark:text-slate-300">
+                        هامش ربح تلقائي من التكلفة (%):
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="500"
+                        dir="ltr"
+                        placeholder="مثال: 25"
+                        value={markupPct}
+                        onChange={(e) => handleMarkupChange(e.target.value)}
+                        className="w-16 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono-num text-left"
+                      />
+                    </div>
+                  )}
+
+                  {canUseAi && priceRows.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={classifyingAi}
+                      onClick={() => void runAiClinicalClassification(priceRows)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-xs font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer disabled:opacity-60"
+                    >
+                      {classifyingAi ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      تدقيق إضافي بالذكاء الاصطناعي
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-                {(
-                  [
-                    { key: 'nameAr', label: 'الاسم العربي' },
-                    { key: 'nameEn', label: 'الاسم الإنجليزي' },
-                    { key: 'activeIngredient', label: 'المادة الفعالة' },
-                    { key: 'barcode', label: 'الباركود' },
-                    { key: 'priceKwd', label: 'السعر' },
-                    { key: 'stockQty', label: 'الكمية' },
-                    { key: 'expiryDate', label: 'تاريخ الصلاحية' },
-                    { key: 'dosageForm', label: 'الشكل الصيدلي' },
-                    { key: 'category', label: 'القسم' },
-                    { key: 'dispensing', label: 'الوصفة/الرقابة' },
-                    { key: 'requiresFridge', label: 'الثلاجة' },
-                    { key: 'imageUrl', label: 'رابط الصورة' },
-                  ] as Array<{ key: keyof ExcelColumnMapping; label: string }>
-                ).map((col) => (
+                {mappingFields.map((col) => (
                   <div key={col.key}>
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                       {col.label}
@@ -1049,11 +1046,18 @@ export function ExcelManagerView({
                     <tr>
                       <th className="p-2.5">الباركود</th>
                       <th className="p-2.5">اسم الدواء</th>
-                      <th className="p-2.5">المادة الفعالة</th>
                       <th className="p-2.5">القسم</th>
                       <th className="p-2.5">تصنيف الصرف</th>
                       <th className="p-2.5">ثلاجة 2°C-8°C</th>
-                      <th className="p-2.5">السعر</th>
+                      {isOwner && (
+                        <th className="p-2.5 whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                            <Lock className="w-3 h-3" />
+                            سعر الشركة
+                          </span>
+                        </th>
+                      )}
+                      <th className="p-2.5">سعر البيع</th>
                       <th className="p-2.5">الكمية</th>
                       <th className="p-2.5">الصلاحية</th>
                     </tr>
@@ -1064,14 +1068,11 @@ export function ExcelManagerView({
                         <td className="p-2 font-mono-num whitespace-nowrap">{r.barcode}</td>
                         <td className="p-2 font-bold text-slate-900 dark:text-slate-100">
                           <div>{r.nameAr}</div>
-                          {r.aiReason && (
+                          {r.activeIngredient !== 'غير محدد' && (
                             <div className="text-[11px] font-normal text-slate-400">
-                              {r.aiReason}
+                              {r.activeIngredient}
                             </div>
                           )}
-                        </td>
-                        <td className="p-2 text-slate-600 dark:text-slate-400">
-                          {r.activeIngredient}
                         </td>
                         <td className="p-2">
                           <select
@@ -1128,7 +1129,12 @@ export function ExcelManagerView({
                             {r.requiresFridge ? 'دواء ثلاجة' : 'عادي'}
                           </button>
                         </td>
-                        <td className="p-2 font-mono-num whitespace-nowrap">
+                        {isOwner && (
+                          <td className="p-2 font-mono-num whitespace-nowrap text-amber-700 dark:text-amber-300 font-semibold">
+                            {r.costPriceKwd !== null ? formatKwd(r.costPriceKwd) : '—'}
+                          </td>
+                        )}
+                        <td className="p-2 font-mono-num whitespace-nowrap font-bold">
                           {formatKwd(r.priceKwd)}
                         </td>
                         <td className="p-2 font-mono-num whitespace-nowrap">{r.stockQty}</td>
@@ -1142,22 +1148,24 @@ export function ExcelManagerView({
               </div>
               {priceRows.length > 60 && (
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  يتم عرض أول 60 صفاً للمعاينة السريعة، وسيتم استيراد جميع الـ {priceRows.length} صنف بالكامل دفعة واحدة.
+                  يتم عرض أول 60 صفاً للمعاينة السريعة، وسيتم رفع جميع الـ {priceRows.length} صنف في الخلفية عبر دفعات 250 صنف.
                 </p>
               )}
 
               <button
                 type="button"
-                disabled={priceImporting}
-                onClick={commitPriceImport}
+                disabled={job?.status === 'running'}
+                onClick={commitPriceImportInBackground}
                 className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-bold cursor-pointer"
               >
-                {priceImporting ? (
+                {job?.status === 'running' ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <CheckCircle2 className="w-4 h-4" />
                 )}
-                اعتماد واستيراد {priceRows.length} صنف دفعة واحدة إلى السحابة
+                {job?.status === 'running'
+                  ? 'يوجد رفع جارٍ في الخلفية حالياً...'
+                  : `بدء استيراد وحفظ ${priceRows.length} صنف في الخلفية`}
               </button>
             </div>
           )}

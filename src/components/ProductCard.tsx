@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -5,6 +6,7 @@ import {
   FileWarning,
   Heart,
   Layers,
+  Loader2,
   Plus,
   ShieldAlert,
   Snowflake,
@@ -25,6 +27,8 @@ import { ProductImageBox } from './ProductImageBox';
 interface ProductCardProps {
   product: Product;
   resolvedMediaUrl?: string;
+  costPriceKwd?: number;
+  isOwner?: boolean;
   nowMs: number;
   canEdit: boolean;
   canDelete: boolean;
@@ -35,13 +39,16 @@ interface ProductCardProps {
   onOpenAlternatives: (product: Product) => void;
   onOpenDetail: (product: Product) => void;
   onToggleFavorite: (product: Product) => void;
+  onQuickPhoto?: (product: Product, file: File) => void | Promise<void>;
   onEdit?: (product: Product) => void;
-  onDelete?: (product: Product) => void;
+  onDelete?: (product: Product) => void | Promise<void>;
 }
 
 export function ProductCard({
   product,
   resolvedMediaUrl,
+  costPriceKwd,
+  isOwner = false,
   nowMs,
   canEdit,
   canDelete,
@@ -52,9 +59,11 @@ export function ProductCard({
   onOpenAlternatives,
   onOpenDetail,
   onToggleFavorite,
+  onQuickPhoto,
   onEdit,
   onDelete,
 }: ProductCardProps) {
+  const [deleting, setDeleting] = useState(false);
   const stock = getStockBadge(product.stockQty);
   const discount = getActiveDiscountInfo(product, nowMs);
   const dispensing = resolveDispensingType(product);
@@ -66,9 +75,16 @@ export function ProductCard({
       }`}
     >
       <div className="flex flex-col sm:flex-row gap-4">
-        <button
-          type="button"
+        <div
+          role="button"
+          tabIndex={0}
           onClick={() => onOpenDetail(product)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onOpenDetail(product);
+            }
+          }}
           aria-label={`عرض تفاصيل ${product.nameAr}`}
           className="cursor-pointer text-right shrink-0 focus:outline-none"
         >
@@ -78,9 +94,15 @@ export function ProductCard({
             nameAr={product.nameAr}
             nameEn={product.nameEn}
             category={product.category}
+            dosageForm={product.dosageForm}
+            onQuickPhoto={
+              canEdit && onQuickPhoto
+                ? (file) => onQuickPhoto(product, file)
+                : undefined
+            }
             className="w-full sm:w-28 h-28 sm:h-24"
           />
-        </button>
+        </div>
 
         <div className="flex-1 min-w-0 space-y-2">
           <div className="flex items-start justify-between gap-3">
@@ -115,6 +137,11 @@ export function ProductCard({
               ) : (
                 <span className="text-base font-extrabold text-slate-900 dark:text-slate-100 font-mono-num">
                   {formatKwd(discount.effectivePrice)}
+                </span>
+              )}
+              {isOwner && typeof costPriceKwd === 'number' && (
+                <span className="block text-[11px] font-bold text-amber-700 dark:text-amber-300 font-mono-num mt-0.5">
+                  التكلفة: {formatKwd(costPriceKwd)}
                 </span>
               )}
             </div>
@@ -246,11 +273,26 @@ export function ProductCard({
               {canDelete && onDelete && (
                 <button
                   type="button"
-                  onClick={() => onDelete(product)}
+                  disabled={deleting}
+                  onClick={async () => {
+                    if (deleting) return;
+                    setDeleting(true);
+                    try {
+                      await onDelete(product);
+                    } catch {
+                      // Error handled via parent notice
+                    } finally {
+                      setDeleting(false);
+                    }
+                  }}
                   title="حذف الصنف"
-                  className="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                  className="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer disabled:opacity-50"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  {deleting ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-rose-600" />
+                  ) : (
+                    <Trash2 className="w-4 h-4" />
+                  )}
                 </button>
               )}
             </div>

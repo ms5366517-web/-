@@ -61,51 +61,58 @@ service cloud.firestore {
       );
     }
 
-    function canEditPricesOrProducts() {
+    function hasPerm(permKey) {
       return isOwner() || (
         isActiveMember() &&
         ('permissions' in userDoc()) &&
         userDoc().permissions is map &&
-        (
-          (('canEditPrices' in userDoc().permissions) && userDoc().permissions.canEditPrices == true) ||
-          (('canAddProducts' in userDoc().permissions) && userDoc().permissions.canAddProducts == true) ||
-          (('canManageExcel' in userDoc().permissions) && userDoc().permissions.canManageExcel == true)
-        )
+        (permKey in userDoc().permissions) &&
+        userDoc().permissions[permKey] == true
       );
+    }
+
+    function canEditPricesOrProducts() {
+      return hasPerm('canEditPrices') || hasPerm('canAddProducts') || hasPerm('canManageExcel') || hasPerm('canManageOffers');
     }
 
     function canManageProducts() {
-      return isOwner() || (
-        isActiveMember() &&
-        ('permissions' in userDoc()) &&
-        userDoc().permissions is map &&
-        (
-          (('canAddProducts' in userDoc().permissions) && userDoc().permissions.canAddProducts == true) ||
-          (('canManageExcel' in userDoc().permissions) && userDoc().permissions.canManageExcel == true)
-        )
-      );
+      return hasPerm('canAddProducts') || hasPerm('canManageExcel');
+    }
+
+    function canDeleteProducts() {
+      return hasPerm('canDeleteProducts') || hasPerm('canAddProducts');
+    }
+
+    function canViewOrders() {
+      return hasPerm('canViewOrders') || hasPerm('canReviewPrescriptions');
+    }
+
+    function canReviewRx() {
+      return hasPerm('canReviewPrescriptions');
     }
 
     function canViewLogs() {
-      return isOwner() || (
-        isActiveMember() &&
-        ('permissions' in userDoc()) &&
-        userDoc().permissions is map &&
-        ('canViewActivityLogs' in userDoc().permissions) &&
-        userDoc().permissions.canViewActivityLogs == true
-      );
+      return hasPerm('canViewActivityLogs');
     }
 
     // 3. Entity Validation Blueprints
     function isValidPermissions(perms) {
       return perms is map &&
         perms.keys().hasAll(['canUseAi', 'canEditPrices', 'canAddProducts', 'canManageExcel', 'canViewActivityLogs']) &&
-        perms.keys().hasOnly(['canUseAi', 'canEditPrices', 'canAddProducts', 'canManageExcel', 'canViewActivityLogs']) &&
+        perms.keys().hasOnly([
+          'canUseAi', 'canEditPrices', 'canAddProducts', 'canDeleteProducts',
+          'canManageExcel', 'canReviewPrescriptions', 'canManageOffers',
+          'canViewOrders', 'canViewActivityLogs'
+        ]) &&
         perms.canUseAi is bool &&
         perms.canEditPrices is bool &&
         perms.canAddProducts is bool &&
         perms.canManageExcel is bool &&
-        perms.canViewActivityLogs is bool;
+        perms.canViewActivityLogs is bool &&
+        (!('canDeleteProducts' in perms) || perms.canDeleteProducts is bool) &&
+        (!('canReviewPrescriptions' in perms) || perms.canReviewPrescriptions is bool) &&
+        (!('canManageOffers' in perms) || perms.canManageOffers is bool) &&
+        (!('canViewOrders' in perms) || perms.canViewOrders is bool);
     }
 
     function isSafeDefaultPermissions(perms) {
@@ -113,7 +120,11 @@ service cloud.firestore {
         perms.canEditPrices == false &&
         perms.canAddProducts == false &&
         perms.canManageExcel == false &&
-        perms.canViewActivityLogs == false;
+        perms.canViewActivityLogs == false &&
+        (!('canDeleteProducts' in perms) || perms.canDeleteProducts == false) &&
+        (!('canReviewPrescriptions' in perms) || perms.canReviewPrescriptions == false) &&
+        (!('canManageOffers' in perms) || perms.canManageOffers == false) &&
+        (!('canViewOrders' in perms) || perms.canViewOrders == false);
     }
 
     function isValidUserProfile(data) {
@@ -123,7 +134,6 @@ service cloud.firestore {
         data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
         data.role in ['owner', 'staff'] &&
         data.active is bool &&
-        (!('whatsappPhone' in data) || data.whatsappPhone == null || (data.whatsappPhone is string && data.whatsappPhone.size() <= 30)) &&
         (!('permissions' in data) || data.permissions == null || isValidPermissions(data.permissions)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -135,7 +145,6 @@ service cloud.firestore {
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
         data.role in ['owner', 'staff'] &&
         data.active is bool &&
-        (!('whatsappPhone' in data) || data.whatsappPhone == null || (data.whatsappPhone is string && data.whatsappPhone.size() <= 30)) &&
         (!('permissions' in data) || data.permissions == null || isValidPermissions(data.permissions)) &&
         data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 && data.createdBy.matches('^[a-zA-Z0-9_\\-]+$') &&
         data.createdAt is timestamp &&
@@ -172,6 +181,13 @@ service cloud.firestore {
         (!('discountEndIso' in data) || data.discountEndIso == null || (data.discountEndIso is string && data.discountEndIso.size() <= 40)) &&
         data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$') &&
         data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProductCost(data) {
+      return data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 128 && data.productId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.costPriceKwd is number && data.costPriceKwd >= 0 && data.costPriceKwd <= 100000 &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$') &&
         data.updatedAt is timestamp;
     }
 
@@ -246,7 +262,7 @@ service cloud.firestore {
       allow create: if isValidId(uid) && isVerified() &&
         isValidUserProfile(incoming()) &&
         incoming().keys().hasAll(['uid', 'displayName', 'username', 'email', 'role', 'active', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['uid', 'displayName', 'username', 'email', 'role', 'active', 'whatsappPhone', 'permissions', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'displayName', 'username', 'email', 'role', 'active', 'permissions', 'createdAt', 'updatedAt']) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
@@ -267,7 +283,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'email', 'role', 'active', 'whatsappPhone', 'permissions', 'updatedAt'])) ||
+          (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'email', 'role', 'active', 'permissions', 'updatedAt'])) ||
           (
             request.auth.uid == uid &&
             incoming().role == existing().role &&
@@ -286,7 +302,7 @@ service cloud.firestore {
       allow create: if isValidId(inviteId) && isOwner() &&
         isValidStaffInvite(incoming()) &&
         incoming().keys().hasAll(['email', 'username', 'displayName', 'role', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['email', 'username', 'displayName', 'role', 'active', 'whatsappPhone', 'permissions', 'createdBy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['email', 'username', 'displayName', 'role', 'active', 'permissions', 'createdBy', 'createdAt', 'updatedAt']) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
@@ -296,7 +312,7 @@ service cloud.firestore {
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'username', 'displayName', 'role', 'active', 'whatsappPhone', 'permissions', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'username', 'displayName', 'role', 'active', 'permissions', 'updatedAt']);
 
       allow delete: if isValidId(inviteId) && isOwner();
     }
@@ -329,7 +345,30 @@ service cloud.firestore {
           (isActiveMember() && incoming().diff(existing()).affectedKeys().hasOnly(['isFavorite', 'updatedBy', 'updatedAt']))
         );
 
-      allow delete: if isValidId(productId) && canManageProducts();
+      allow delete: if isValidId(productId) && canDeleteProducts();
+    }
+
+    // Super Admin ONLY: Confidential company/cost prices isolated from all staff & customer queries
+    match /product_costs/{productId} {
+      allow get: if isValidId(productId) && isOwner();
+      allow list: if isOwner();
+
+      allow create: if isValidId(productId) && isOwner() &&
+        isValidProductCost(incoming()) &&
+        incoming().keys().hasAll(['productId', 'costPriceKwd', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['productId', 'costPriceKwd', 'updatedBy', 'updatedAt']) &&
+        incoming().productId == productId &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(productId) && isOwner() &&
+        isValidProductCost(incoming()) &&
+        incoming().productId == existing().productId &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['costPriceKwd', 'updatedBy', 'updatedAt']);
+
+      allow delete: if isValidId(productId) && isOwner();
     }
 
     match /product_media/{productId} {
@@ -355,8 +394,8 @@ service cloud.firestore {
     }
 
     match /orders/{orderId} {
-      allow get: if isValidId(orderId) && isActiveMember();
-      allow list: if isActiveMember();
+      allow get: if isValidId(orderId) && isActiveMember() && (canViewOrders() || existing().createdByUid == request.auth.uid);
+      allow list: if isActiveMember() && (canViewOrders() || resource.data.createdByUid == request.auth.uid);
 
       allow create: if isValidId(orderId) && isActiveMember() &&
         isValidOrder(incoming()) &&
@@ -371,7 +410,11 @@ service cloud.firestore {
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewNote', 'reviewedByName', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewNote', 'reviewedByName', 'updatedAt']) &&
+        (
+          canReviewRx() ||
+          (!(incoming().status in ['approved', 'rejected']) && canViewOrders())
+        );
 
       allow delete: if isValidId(orderId) && isOwner();
     }

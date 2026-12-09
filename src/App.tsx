@@ -33,12 +33,14 @@ import {
   X,
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { ImportQueueProvider } from './contexts/ImportQueueContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthGate } from './components/AuthGate';
 import { ProductCard } from './components/ProductCard';
 import { CustomerBasket } from './components/CustomerBasket';
 import { SwipeDrawer } from './components/SwipeDrawer';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { BackgroundImportBar } from './components/BackgroundImportBar';
 import type { AiScannerMode } from './components/AiScannerModal';
 import {
   AppNotification,
@@ -51,6 +53,7 @@ import {
 } from './types/pharmacy';
 import {
   compressPrescriptionImage,
+  extractUserFriendlyError,
   formatArabicDateTime,
   formatKwd,
   getActiveDiscountInfo,
@@ -59,7 +62,6 @@ import {
 } from './lib/formatters';
 import { getThemeTokens } from './lib/theme';
 import {
-  backfillMissingProductImages,
   createInAppOrder,
   findSmartAlternatives,
   isOutdatedOrMockupImage,
@@ -69,9 +71,11 @@ import {
   markNotificationRead,
   removeProduct,
   saveProduct,
+  saveProductQuickPhoto,
   seedInitialCatalog,
   subscribeAppNotifications,
   subscribeOrders,
+  subscribeProductCosts,
   subscribeProducts,
   toggleProductFavorite,
 } from './lib/pharmacyService';
@@ -182,6 +186,7 @@ function PharmacyWorkspace({
   const [products, setProducts] = useState<Product[]>([]);
   const [productsLoaded, setProductsLoaded] = useState(false);
   const [mediaMap, setMediaMap] = useState<Record<string, string>>({});
+  const [costMap, setCostMap] = useState<Record<string, number>>({});
   const [orders, setOrders] = useState<PharmacyOrder[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
 
@@ -191,6 +196,7 @@ function PharmacyWorkspace({
   const [basket, setBasket] = useState<BasketItem[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [seeding, setSeeding] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState('');
 
   // Modals
   const [altTarget, setAltTarget] = useState<Product | null>(null);
@@ -205,8 +211,6 @@ function PharmacyWorkspace({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const edgeSwipeStart = useRef<{ x: number; y: number } | null>(null);
-  const autoImageUpgradeRan = useRef(false);
-  const [imageUpgradeNotice, setImageUpgradeNotice] = useState('');
 
   const isOwner = profile?.role === 'owner';
   const canUseAi = isOwner || effectivePermissions.canUseAi;
@@ -214,12 +218,20 @@ function PharmacyWorkspace({
     isOwner ||
     effectivePermissions.canEditPrices ||
     effectivePermissions.canAddProducts ||
+    effectivePermissions.canDeleteProducts ||
+    effectivePermissions.canManageOffers ||
     effectivePermissions.canManageExcel;
-  const canAddOrDelete =
+  const canAddProducts =
     isOwner ||
     effectivePermissions.canAddProducts ||
     effectivePermissions.canManageExcel;
+  const canDeleteProducts = isOwner || effectivePermissions.canDeleteProducts;
   const canManageExcel = isOwner || effectivePermissions.canManageExcel;
+  const canReviewRx = isOwner || effectivePermissions.canReviewPrescriptions;
+  const canViewOrders =
+    isOwner ||
+    effectivePermissions.canViewOrders ||
+    effectivePermissions.canReviewPrescriptions;
   const canViewAdminOrLogs =
     isOwner || effectivePermissions.canViewActivityLogs;
 
@@ -277,85 +289,48 @@ function PharmacyWorkspace({
     setVisibleLimit(40);
   }, [deferredSearch, quickFilter, activeTab]);
 
-  // Live Firestore subscriptions: products, orders, in-app notifications
+  // Live Firestore subscriptions: products, owner costs, orders, in-app notifications
   useEffect(() => {
     if (!profile || !profile.active || !profileSynced) return;
-    const unsubProducts = subscribeProducts((list) => {
-      setProducts(list);
-      setProductsLoaded(true);
+    const unsubs: Array<() => void> = [];
 
-      const mediaItems = list
-        .filter((p) => p.imageUrl.startsWith('media:'))
-        .map((p) => ({ id: p.id, ref: p.imageUrl }));
-      if (mediaItems.length > 0) {
-        void loadProductMediaMap(mediaItems).then((map) => {
-          if (Object.keys(map).length > 0) {
-            setMediaMap((prev) => ({ ...prev, ...map }));
-          }
-        });
-      }
-    });
-    const unsubOrders = subscribeOrders((list) => {
-      setOrders(list);
-    });
-    const unsubNotifs = subscribeAppNotifications((list) => {
-      setNotifications(list);
-    });
-    return () => {
-      unsubProducts();
-      unsubOrders();
-      unsubNotifs();
-    };
-  }, [profile?.uid, profile?.active, profileSynced]);
-
-  // Automatically upgrade any static mockups or older unversioned images to real photos once per session
-  useEffect(() => {
-    if (!productsLoaded || !canEditPrices || !profile?.uid) return;
-    if (autoImageUpgradeRan.current) return;
-    const outdated = products.filter((p) => isOutdatedOrMockupImage(p.imageUrl));
-    if (outdated.length === 0) {
-      autoImageUpgradeRan.current = true;
-      return;
-    }
-
-    autoImageUpgradeRan.current = true;
-    let cancelled = false;
-    setImageUpgradeNotice(
-      `جاري تحديث ${outdated.length} صورة إلى الصور الحقيقية للأدوية والمنتجات...`,
+    unsubs.push(
+      subscribeProducts((list) => {
+        setProducts(list);
+        setProductsLoaded(true);
+      }),
     );
 
-    void backfillMissingProductImages(
-      outdated,
-      profile.uid,
-      (done, total, found) => {
-        if (cancelled) return;
-        setImageUpgradeNotice(
-          `جاري تحديث الصور الحقيقية (${done}/${total} · تم تحديث ${found})...`,
-        );
-      },
-      {
-        forceAll: false,
-        onImageAttached: (productId, _ref, dataUrl) => {
-          if (cancelled) return;
-          setMediaMap((prev) => ({ ...prev, [productId]: dataUrl }));
+    unsubs.push(
+      subscribeOrders(
+        {
+          uid: profile.uid,
+          canViewAll: canViewOrders,
         },
-      },
-    ).then((found) => {
-      if (cancelled) return;
-      if (found > 0) {
-        setImageUpgradeNotice(
-          `تم تحديث ${found} صورة حقيقية ومزامنتها سحابياً مع جميع الأجهزة.`,
-        );
-        setTimeout(() => setImageUpgradeNotice(''), 4000);
-      } else {
-        setImageUpgradeNotice('');
-      }
-    });
+        (list) => {
+          setOrders(list);
+        },
+      ),
+    );
+
+    unsubs.push(
+      subscribeAppNotifications((list) => {
+        setNotifications(list);
+      }),
+    );
+
+    if (isOwner) {
+      unsubs.push(subscribeProductCosts(setCostMap));
+    } else {
+      setCostMap({});
+    }
 
     return () => {
-      cancelled = true;
+      for (const unsub of unsubs) {
+        unsub();
+      }
     };
-  }, [productsLoaded, products, canEditPrices, profile?.uid]);
+  }, [profile?.uid, profile?.active, profileSynced, isOwner, canViewOrders]);
 
   // Global keyboard shortcuts: Esc clears search or closes overlays, Ctrl+V opens prescription analyzer
   useEffect(() => {
@@ -402,14 +377,16 @@ function PharmacyWorkspace({
 
   // Keep activeTab valid whenever owner revokes/grants permissions live
   useEffect(() => {
-    if (activeTab === 'price_editor' && !canEditPrices) {
+    if (activeTab === 'orders' && !canViewOrders) {
+      setRoute(DEFAULT_ROUTE);
+    } else if (activeTab === 'price_editor' && !canEditPrices) {
       setRoute(DEFAULT_ROUTE);
     } else if (activeTab === 'excel' && !canManageExcel) {
       setRoute(DEFAULT_ROUTE);
     } else if (activeTab === 'admin' && !canViewAdminOrLogs) {
       setRoute(DEFAULT_ROUTE);
     }
-  }, [activeTab, canEditPrices, canManageExcel, canViewAdminOrLogs]);
+  }, [activeTab, canViewOrders, canEditPrices, canManageExcel, canViewAdminOrLogs]);
 
   // O(1) Barcode Map + Pre-Normalized Search Index for instant search across thousands of products
   const { barcodeMap, indexedProducts, productById } = useMemo(() => {
@@ -516,6 +493,63 @@ function PharmacyWorkspace({
     ? productById.get(selectedProductId) || null
     : null;
 
+  // Lazy-load verified box photos ONLY for currently visible cards and open views
+  useEffect(() => {
+    if (!productsLoaded) return;
+    const pool = new Map<string, Product>();
+
+    for (const p of visibleProducts) {
+      pool.set(p.id, p);
+    }
+    if (selectedProduct) {
+      pool.set(selectedProduct.id, selectedProduct);
+      for (const alt of findSmartAlternatives(selectedProduct, products, nowMs)) {
+        pool.set(alt.id, alt);
+      }
+    }
+    if (altTarget) {
+      pool.set(altTarget.id, altTarget);
+      for (const alt of findSmartAlternatives(altTarget, products, nowMs)) {
+        pool.set(alt.id, alt);
+      }
+    }
+    if (activeTab === 'price_editor') {
+      for (const p of products.slice(0, 50)) {
+        pool.set(p.id, p);
+      }
+    }
+
+    const needed = Array.from(pool.values())
+      .filter(
+        (p) =>
+          p.imageUrl.startsWith('media:') &&
+          !isOutdatedOrMockupImage(p.imageUrl) &&
+          !mediaMap[p.id],
+      )
+      .map((p) => ({ id: p.id, ref: p.imageUrl }));
+
+    if (needed.length === 0) return;
+
+    let cancelled = false;
+    void loadProductMediaMap(needed).then((fetched) => {
+      if (cancelled || Object.keys(fetched).length === 0) return;
+      setMediaMap((prev) => ({ ...prev, ...fetched }));
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    productsLoaded,
+    visibleProducts,
+    selectedProduct,
+    altTarget,
+    activeTab,
+    products,
+    nowMs,
+    mediaMap,
+  ]);
+
   const pendingOrdersCount = orders.filter(
     (o) => o.status === 'pending_rx_review',
   ).length;
@@ -598,27 +632,66 @@ function PharmacyWorkspace({
 
   async function handleToggleFavorite(product: Product) {
     if (!profile) return;
-    await toggleProductFavorite(product.id, !product.isFavorite, profile.uid);
+    try {
+      await toggleProductFavorite(product.id, !product.isFavorite, profile.uid);
+    } catch (err) {
+      setWorkspaceError(
+        extractUserFriendlyError(
+          err,
+          'تعذر تحديث قائمة المفضلة حالياً (تأكد من صلاحية التعديل أو حصة السحابة).',
+        ),
+      );
+    }
   }
 
-  async function handleDeleteProduct(product: Product) {
-    if (!profile || !canAddOrDelete) return;
-    await removeProduct(product.id);
-    if (selectedProductId === product.id) {
-      goBack();
-    }
+  async function handleQuickPhoto(product: Product, file: File) {
+    if (!profile || !canEditPrices) return;
+    const res = await saveProductQuickPhoto(product.id, file, profile.uid);
+    setMediaMap((prev) => ({ ...prev, [product.id]: res.dataUrl }));
     await logActivity(
       profile,
-      'product_delete',
-      `حذف صنف: ${product.nameAr} (${product.barcode})`,
+      'product_edit',
+      `تحديث صورة علبة الصنف: ${product.nameAr}`,
     ).catch(() => {});
   }
 
+  async function handleDeleteProduct(product: Product) {
+    if (!profile || !canDeleteProducts) return;
+    setWorkspaceError('');
+    try {
+      await removeProduct(product.id, isOwner, {
+        imageUrl: product.imageUrl,
+        hasCost: isOwner && costMap[product.id] !== undefined,
+      });
+      setProducts((prev) => prev.filter((p) => p.id !== product.id));
+      setMediaMap((prev) => {
+        if (!prev[product.id]) return prev;
+        const copy = { ...prev };
+        delete copy[product.id];
+        return copy;
+      });
+      if (selectedProductId === product.id) {
+        goBack();
+      }
+      await logActivity(
+        profile,
+        'product_delete',
+        `حذف صنف: ${product.nameAr} (${product.barcode})`,
+      ).catch(() => {});
+    } catch (err) {
+      const msg = extractUserFriendlyError(
+        err,
+        'تعذر حذف الصنف من السحابة حالياً، يرجى المحاولة مرة أخرى.',
+      );
+      setWorkspaceError(msg);
+      throw new Error(msg);
+    }
+  }
+
   async function handleSeedCatalog() {
-    if (!profile || !canAddOrDelete) return;
+    if (!profile || !canAddProducts) return;
     setSeeding(true);
     try {
-      autoImageUpgradeRan.current = false;
       const count = await seedInitialCatalog(profile.uid);
       await logActivity(
         profile,
@@ -655,7 +728,7 @@ function PharmacyWorkspace({
       key: 'orders',
       label: 'الطلبات ومراجعة الوصفات',
       icon: ClipboardList,
-      visible: true,
+      visible: canViewOrders,
       badge: pendingOrdersCount,
     },
     {
@@ -765,7 +838,7 @@ function PharmacyWorkspace({
           </span>
           <span aria-hidden="true">·</span>
           <span className={`font-semibold whitespace-nowrap ${theme.primaryText}`}>
-            {isOwner ? 'مالك الصيدلية (المشرف)' : 'موظف الكول سنتر'}
+            {isOwner ? 'المدير العام (مالك الصيدلية)' : 'موظف الصيدلية'}
           </span>
         </div>
 
@@ -816,7 +889,11 @@ function PharmacyWorkspace({
                         type="button"
                         onClick={() => {
                           if (!n.isRead) void markNotificationRead(n.id);
-                          navigateTo({ tab: 'orders', selectedProductId: null });
+                          if (canViewOrders) {
+                            navigateTo({ tab: 'orders', selectedProductId: null });
+                          } else {
+                            setNotifOpen(false);
+                          }
                         }}
                         className={`w-full text-right p-3 text-xs space-y-1 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer ${
                           n.isRead ? 'opacity-75' : 'bg-emerald-50/40 dark:bg-emerald-950/20'
@@ -838,15 +915,17 @@ function PharmacyWorkspace({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    navigateTo({ tab: 'orders', selectedProductId: null })
-                  }
-                  className="w-full py-2.5 text-center text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-slate-50 dark:bg-slate-800/70 border-t border-slate-200 dark:border-slate-800 hover:bg-slate-100 cursor-pointer"
-                >
-                  فتح صفحة الطلبات ومراجعة الوصفات
-                </button>
+                {canViewOrders && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigateTo({ tab: 'orders', selectedProductId: null })
+                    }
+                    className="w-full py-2.5 text-center text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-slate-50 dark:bg-slate-800/70 border-t border-slate-200 dark:border-slate-800 hover:bg-slate-100 cursor-pointer"
+                  >
+                    فتح صفحة الطلبات ومراجعة الوصفات
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -995,17 +1074,16 @@ function PharmacyWorkspace({
 
         {/* Main Workspace Content */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 space-y-4">
-          {/* Live Background Real-Photo Sync Banner */}
-          {imageUpgradeNotice && (
-            <div className="bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-xl px-4 py-2.5 flex items-center justify-between gap-2 text-xs font-bold text-emerald-800 dark:text-emerald-200">
-              <span>{imageUpgradeNotice}</span>
+          {workspaceError && (
+            <div className="rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 px-4 py-3 flex items-center justify-between gap-3 text-xs font-semibold text-rose-700 dark:text-rose-200">
+              <span>{workspaceError}</span>
               <button
                 type="button"
-                onClick={() => setImageUpgradeNotice('')}
-                className="p-1 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900 cursor-pointer"
+                onClick={() => setWorkspaceError('')}
                 aria-label="إغلاق التنبيه"
+                className="p-1 rounded-md hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer shrink-0"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
           )}
@@ -1099,6 +1177,10 @@ function PharmacyWorkspace({
                     <ProductDetailView
                       product={selectedProduct}
                       resolvedMediaUrl={mediaMap[selectedProduct.id]}
+                      costPriceKwd={
+                        isOwner ? costMap[selectedProduct.id] : undefined
+                      }
+                      isOwner={isOwner}
                       alternatives={findSmartAlternatives(
                         selectedProduct,
                         products,
@@ -1114,6 +1196,9 @@ function PharmacyWorkspace({
                         navigateTo({ selectedProductId: p.id })
                       }
                       onToggleFavorite={handleToggleFavorite}
+                      onQuickPhoto={
+                        canEditPrices ? handleQuickPhoto : undefined
+                      }
                       onEdit={(p) => {
                         setEditingProduct(p);
                         setFormOpen(true);
@@ -1223,7 +1308,7 @@ function PharmacyWorkspace({
                           ))}
                         </div>
 
-                        {canAddOrDelete && (
+                        {canAddProducts && (
                           <button
                             type="button"
                             onClick={() => {
@@ -1269,12 +1354,12 @@ function PharmacyWorkspace({
                             قاعدة بيانات الصيدلية فارغة حالياً
                           </h2>
                           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                            {canAddOrDelete
+                            {canAddProducts
                               ? 'يمكنك تحميل كتالوج الصيدلية الافتراضي (10 أصناف طبية) أو استيراد آلاف الأصناف من ملف Excel / CSV.'
-                              : 'يرجى التواصل مع مالك الصيدلية لتحميل قائمة الأصناف والأسعار.'}
+                              : 'يرجى التواصل مع المدير العام لتحميل قائمة الأصناف والأسعار.'}
                           </p>
                         </div>
-                        {canAddOrDelete && (
+                        {canAddProducts && (
                           <button
                             type="button"
                             disabled={seeding}
@@ -1304,9 +1389,13 @@ function PharmacyWorkspace({
                             key={product.id}
                             product={product}
                             resolvedMediaUrl={mediaMap[product.id]}
+                            costPriceKwd={
+                              isOwner ? costMap[product.id] : undefined
+                            }
+                            isOwner={isOwner}
                             nowMs={nowMs}
                             canEdit={canEditPrices}
-                            canDelete={canAddOrDelete}
+                            canDelete={canDeleteProducts}
                             density={settings.cardDensity}
                             primaryBtnClass={theme.primaryBg}
                             alternativesCount={alternativesCountMap[product.id] || 0}
@@ -1316,6 +1405,9 @@ function PharmacyWorkspace({
                               navigateTo({ selectedProductId: p.id })
                             }
                             onToggleFavorite={handleToggleFavorite}
+                            onQuickPhoto={
+                              canEditPrices ? handleQuickPhoto : undefined
+                            }
                             onEdit={(p) => {
                               setEditingProduct(p);
                               setFormOpen(true);
@@ -1365,7 +1457,7 @@ function PharmacyWorkspace({
             </div>
           )}
 
-          {activeTab === 'orders' && (
+          {activeTab === 'orders' && canViewOrders && (
             <Suspense
               fallback={
                 <div className="p-8 text-center text-xs font-semibold text-slate-500">
@@ -1377,7 +1469,7 @@ function PharmacyWorkspace({
                 profile={profile}
                 orders={orders}
                 notifications={notifications}
-                canReviewRx={isOwner || effectivePermissions.canEditPrices || effectivePermissions.canUseAi}
+                canReviewRx={canReviewRx}
               />
             </Suspense>
           )}
@@ -1395,10 +1487,17 @@ function PharmacyWorkspace({
                 effectivePermissions={effectivePermissions}
                 products={products}
                 mediaMap={mediaMap}
+                costMap={isOwner ? costMap : {}}
                 nowMs={nowMs}
-                onImageUpdated={(id, dataUrl) =>
+                onQuickPhoto={canEditPrices ? handleQuickPhoto : undefined}
+                onImageAttached={(id, dataUrl) =>
                   setMediaMap((prev) => ({ ...prev, [id]: dataUrl }))
                 }
+                onProductsDeleted={(deletedIds) => {
+                  const deletedSet = new Set(deletedIds);
+                  setProducts((prev) => prev.filter((p) => !deletedSet.has(p.id)));
+                }}
+                onImagesWiped={() => setMediaMap({})}
                 onAddNew={() => {
                   setEditingProduct(null);
                   setFormOpen(true);
@@ -1425,6 +1524,7 @@ function PharmacyWorkspace({
                 effectivePermissions={effectivePermissions}
                 allProducts={products}
                 nowMs={nowMs}
+                onImagesWiped={() => setMediaMap({})}
                 onImageUpdated={(id, dataUrl) =>
                   setMediaMap((prev) => ({ ...prev, [id]: dataUrl }))
                 }
@@ -1440,11 +1540,18 @@ function PharmacyWorkspace({
                 </div>
               }
             >
-              <AdminSettingsView profile={profile} settings={settings} />
+              <AdminSettingsView
+                profile={profile}
+                settings={settings}
+                products={products}
+                costMap={isOwner ? costMap : {}}
+              />
             </Suspense>
           )}
         </main>
       </div>
+
+      <BackgroundImportBar />
 
       {/* Smart Alternatives Modal */}
       {altTarget && (
@@ -1468,13 +1575,32 @@ function PharmacyWorkspace({
             open={formOpen}
             editingProduct={editingProduct}
             resolvedMediaUrl={editingProduct ? mediaMap[editingProduct.id] : ''}
+            isOwner={isOwner}
+            initialCostPriceKwd={
+              isOwner && editingProduct ? (costMap[editingProduct.id] ?? null) : null
+            }
             onClose={() => {
               setFormOpen(false);
               setEditingProduct(null);
             }}
             onSubmit={async (payload) => {
-              const savedId = await saveProduct(payload, profile.uid, true);
-              if (payload.customImageData) {
+              const savedId = await saveProduct(
+                payload,
+                profile.uid,
+                true,
+                isOwner,
+                (productId, _ref, dataUrl) => {
+                  setMediaMap((prev) => ({ ...prev, [productId]: dataUrl }));
+                },
+              );
+              if (payload.removeImage) {
+                setMediaMap((prev) => {
+                  if (!prev[savedId]) return prev;
+                  const copy = { ...prev };
+                  delete copy[savedId];
+                  return copy;
+                });
+              } else if (payload.customImageData) {
                 setMediaMap((prev) => ({
                   ...prev,
                   [savedId]: payload.customImageData!.dataUrl,
@@ -1499,6 +1625,7 @@ function PharmacyWorkspace({
             initialImage={pastedAiImage}
             allProducts={products}
             barcodeMap={barcodeMap}
+            mediaMap={mediaMap}
             nowMs={nowMs}
             canEditStock={canEditPrices}
             operatorUid={profile.uid}
@@ -1582,7 +1709,9 @@ export default function App() {
   return (
     <ErrorBoundary>
       <AuthProvider>
-        <AppShell />
+        <ImportQueueProvider>
+          <AppShell />
+        </ImportQueueProvider>
       </AuthProvider>
     </ErrorBoundary>
   );
